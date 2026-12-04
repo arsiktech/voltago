@@ -25,7 +25,7 @@ To make it reachable from your phone / share a link, add a tunnel on top (Option
 
 ---
 
-Volta Go is one process: `server.py` (Python stdlib, no pip deps) serves the built React SPA
+Volta Go is one process: `server.py` serves the built React SPA
 **and** the JSON API, fetching live data on demand. So "deploy" = run that one process on a
 host with a public HTTPS URL.
 

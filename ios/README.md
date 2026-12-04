@@ -1,31 +1,8 @@
 # Volta Go iOS — native SwiftUI client
 
-A native iPhone client for the Volta Go backend, laid out like Apple Maps: one full-screen
-MapKit map and one persistent sheet. The sheet pins search, Settings and filter chips at the
-top; below them one scroller holds the results heading, status notes and decision-forward
-station cards. Tapping a pin or a card opens the charger's details inside the same sheet
-(medium height from the map, so the pin stays visible), with Open in Maps or the public source
-as the next tap. Nearby chargers merge into counted clusters in screen space instead of being
-dropped. Liquid Glass is used only for the floating map controls on iOS 26 and later, with an
-opaque fallback for earlier iOS, Reduce Transparency and Increase Contrast. The surface shows verified live stations AND the source-backed free-charger database
-(Lidl, OSM, Barcelona Endolla, municipal open data, …) — the latter clearly marked **"Not live"** (never
-Go-now, and only map-pinned when their location is verified). This is the app's core inventory;
-hiding leads previously left the national overview empty (fixed 2026-07-18, WS-1). Detailed
-nonfatal source warnings live in Settings rather than competing with the route decision.
-
-Nearby requests can attach fresh Barcelona Endolla and Spain-only Spirii AFIR status
-through the same server decision path as MapaREVE. Existing station IDs remain intact.
-Endolla source details credit Ajuntament de Barcelona and link CC BY 4.0; Spirii details
-credit Spirii and the operator. Retrieval, provider publication and status-change times
-are distinct. Status-only evidence supplies no tariff, and stale or failed status cannot
-claim a free connector. `PublicLiveSourcesUITests` verifies the shared disclosure with
-synthetic loopback fixtures, including both providers and all three clocks.
-
-Place search and map navigation work worldwide, with Spain as the initial region.
-Overview requests include the visible bounds instead of downloading a global catalog.
-Crossing the date line and reaching the poles preserve valid API coordinates; views wider
-than the backend's default live budget (1.2° latitude, longitude adjusted for latitude)
-load stored evidence. Geographic support does not imply live coverage or a verified tariff.
+A native iPhone client for Volta Go. Use the [design system](../docs/design-system.md)
+and [shared backend evidence contract](../docs/backend-engine.md) for UI changes.
+Place search works worldwide. Live coverage depends on the regional feeds.
 
 ## Requirements
 - iOS 18.0 or later (iPhone XS/XR and newer), so drivers on older iPhones are covered. The
@@ -55,26 +32,9 @@ Debug builds share the Mac's loopback, so their default base URL
 `xcrun simctl privacy <sim> grant location tech.arsik.volta`) and set a simulated
 location (`xcrun simctl location <sim> set 39.4699,-0.3763`) to see the live near-me mode.
 
-Nearby discovery loads the bounded stored catalogue in parallel with live providers.
-Opening the app requests the driver's location, including the first permission request;
-saved exploration remains usable while location is pending or unavailable. A fresh fix
-opens nearby chargers, while a newer city choice or map gesture keeps ownership of the
-map if the startup location arrives late. Startup and repeated Locate taps reuse the
-existing location/nearby pipeline rather than starting duplicate requests.
-Catalogue rows stay marked “Not live”; a late catalogue response cannot replace a completed
-live response. A recent Core Location fix (at most 15 seconds old, accuracy within 500 m)
-can recenter immediately; other requests use 100 m desired accuracy for neighbourhood lookup.
-Identical pending lookups are coalesced; when MapKit fits a larger visible region, both queries
-refresh to include its edges. `NearbyLoadingUITests` taps the real location control with live
-responses held for 30 s, checks that known nearby rows appear first, and checks that identical
-pending live queries do not restart.
+Use `NearbyLoadingUITests` to verify nearby discovery while live requests are pending.
 Run it serially on the Simulator whose location was set above so Xcode does not create an
 unconfigured parallel Simulator clone.
-
-The editable localhost/LAN/Tailscale presets are development tools compiled only into
-**Debug**. `Info-Debug.plist` permits local networking without a broad arbitrary-loads
-exception. Release has no local-network purpose string or ATS exception and ignores the
-persisted `voltaBaseURL` preference entirely.
 
 ## StoreKit subscription tests
 
@@ -93,34 +53,15 @@ Do not weaken, mock, skip, or expected-fail purchase and entitlement assertions 
 convenience. If StoreKitTest is broken in the installed iOS 27 runtime, record that as a toolchain
 blocker and move to a newer Xcode/iOS 27 runtime pair.
 
-The local `Volta.storekit` file lives under `VoltaTests/` only. The shared scheme points its
-Run and Test actions to that test fixture, while the production app target and Release archive
-contain no StoreKit configuration file.
 For `xcodebuild -project`, the scheme's `../../VoltaTests/Volta.storekit` references resolve
 from the project's embedded workspace, not from the scheme file's directory.
 
-## Paywall implementation (default off)
+## Paywall verification
 
-`PaywallConfig.enabled` remains a literal `false`. In that state the app takes the original
-`RootView` path directly, starts `AppState` immediately, performs no StoreKit admission work,
-and the complete app remains free. Do not enable the flag until the P5 owner gates for App
-Store Connect products, agreements, pricing, legal hosting, and release review are complete.
-
-When the owner later enables it, StoreKit entitlement resolves before charger/location work.
-Access is a one-way latch for that process: a verified subscriber enters without a paywall
-flash, and an expiry, refund, revocation, or billing retry received mid-route does not replace
-the active map. The next cold launch enforces the updated entitlement. Prices, currencies,
-periods, trial eligibility/duration, and yearly savings all come from StoreKit `Product`
-metadata; catalog failure shows Retry + Restore without inventing an offer.
-
-DEBUG paywall flows keep native, offline-safe Terms and Privacy screens for hermetic UI tests.
-Release uses only the separately configured hosted Terms and Privacy URLs; unsafe or missing
-URLs stay visibly pending instead of falling back to the embedded pre-release drafts. Public
-hosting and owner review remain P5 owner gates.
-
-Hermetic DEBUG UI coverage uses `-VoltaUITestPaywall` and optional
-`-VoltaPaywallDebugState <state>`. Both argument names and all override logic are compiled only
-under `#if DEBUG`; Release evaluates only the literal feature flag.
+Follow the [owner approval gates](../GOAL_CONTRACT.md#6-subscription-design).
+Hermetic Debug UI coverage uses `-VoltaUITestPaywall` and optional
+`-VoltaPaywallDebugState <state>`. Verify the selected release branch with the
+final hosted terms and privacy destinations.
 
 ## Debug on a real iPhone
 1. Open the project in Xcode, set your personal team under Signing & Capabilities, Run.
@@ -283,43 +224,10 @@ provider approval still require validation on macOS with the configured service.
 
 ## Localization
 
-`Volta/Localizable.xcstrings` is a String Catalog covering en (source) / es / ru, using
-Xcode's extract-from-source model: every Swift string literal (`Text("...")`,
-`.accessibilityLabel("...")`, `String(localized: "...")`, etc.) stays byte-identical in the
-source — it doubles as the catalog key — so `tests/test_ios_design_contract.py`'s literal
-source-string assertions keep pinning real UI copy. No call site was refactored to a symbolic
-key. A handful of strings that were architecturally unreachable by the extractor (trapped
-inside `String`-typed helper parameters whose signature is pinned by
-`test_ios_design_contract.py`, e.g. `StationDetailView`'s `row(icon:title:detail:)`/
-`claimRow(icon:label:claim:)`) were made extractable by wrapping the literal argument in
-`String(localized:)` at the call site instead — same effect as wrapping in `Text()`, without
-touching the pinned function signatures.
+Use literal string catalog keys. At `String`-typed helper call sites, use
+`String(localized:)` so Xcode can extract the text. Keep localized labels out of
+station decision and eligibility logic.
 
-**es / ru = DRAFT translations, not native-speaker-verified.** They were authored by the
-coding agent with attention to correct EV-charging domain terms (cargador/зарядная станция,
-gratis/бесплатно, disponible/доступно, "Ir ahora"/"Comprobar primero"/"Verificar primero" ↔
-"Ехать сейчас"/"Сначала уточнить"/"Сначала проверить" matching the Go now/Check first/Verify
-first honesty tiers, "No en directo"/"Не в реальном времени" for "Not live", "Datos de …" vs
-"Actualizado …" ↔ "По состоянию на …" vs "Обновлено …" preserving the evidence-age-on-a-lead
-vs freshness-on-a-live-row distinction) and correct plural handling (Spanish one/other;
-Russian one/few/many/other, verified via the compiled `.stringsdict` output for both
-`inflect: true` strings — station/port counts). Final sign-off is an owner/native-speaker
-review step, deferred to Phase P5 (GOAL_CONTRACT.md §5/§7) before shipping to the App Store.
-Until then, treat es/ru copy as functionally correct but not idiomatically final.
-
-The catalog also pins the mixed live/cached trust banner, refresh action, and provenance
-labels in all three languages. `tests/test_ios_design_contract.py` rejects missing static
-SwiftUI literals and verifies that formatted-value placeholders survive translation.
-
-**Honesty-logic note:** `Station.tierLabel` (Live/Official/Directory/Community) and
-`Station.priceText`'s `"Free"` value used to double as both display text AND an internal
-comparison token (`tierLabel == "Official"`, `priceText == "Free"`) inside
-map-pin-verification logic (`tierIsStrong`, `hasExactDirectoryLocation`,
-`isMapLocationVerified`) and a stale-warning-clear check in `AppState.loadOverview()`.
-Localizing the display value without fixing this would have silently broken that logic under
-a non-English device language (comparing a Spanish/Russian string against a hardcoded English
-literal). Fixed via a new locale-invariant `Station.tierKind` used internally instead of
-`tierLabel`, direct `isFree`/`priceMin` checks instead of `priceText == "Free"`, and a
-`warningIsServerUnreachable` flag instead of `warning?.hasPrefix(...)` — all provably
-behavior-preserving (same 56/56 `VoltaTests`/`VoltaUITests`, same `TierLabelTests`/
-`PriceTextTests` assertions, unchanged).
+Spanish and Russian are drafts pending owner and native-speaker release review.
+Keep availability evidence, listed prices and observation age distinct in every
+locale.
