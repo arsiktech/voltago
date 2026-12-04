@@ -1,8 +1,7 @@
 # Volta Go
 
-A free-first EV charging decision tool with worldwide directory support. A Python standard-library API
-combines live availability with source-backed intelligence; React and native iOS
-clients show charging price, parking conditions, freshness, and provenance.
+A free-first EV charging decision tool with worldwide directory support. Web and iOS
+show charging price, parking conditions, freshness, and provenance.
 
 Live app: [voltago.app](https://voltago.app). The worldwide expansion in this checkout
 is a local candidate, not evidence of a production rollout. Live integrations retain
@@ -19,10 +18,7 @@ and runbook](docs/global-coverage.md) for additional adapters, validation and lo
 
 ## Run locally
 
-Use Python **3.14.8**, Node.js **26.12.1** and npm **12.2.0**, matching the CI and
-Docker toolchains. `.python-version`, `.node-version` and the package manifests
-record these versions. Node 26 is the stable Current release line; Xcode 27 with
-the iOS 27 SDK is the native toolchain. The backend needs no Python packages.
+Match the versions in `.python-version`, `.node-version` and `package.json`.
 From the repository root:
 
 ```bash
@@ -72,19 +68,10 @@ Substitute the affected test filename in focused commands. Run the broader suite
 when integration risk warrants it; offline verification does not include browser,
 external-source, native, or manual evidence.
 
-[PR CI](.github/workflows/verify.yml) installs the lockfiles, builds the production
-frontend, runs the unchanged `verify.sh --full` gate, and checks for high/critical
-dependency advisories on Ubuntu 26.04. It also checks the real MapLibre worker,
-cluster/theme behavior, attribution sanitization, map-free recovery, and the built
-container's Python runtime, Madrid timezone and HTTP responses. It retains
-verification logs for seven days. The build runs first because artifact integrity
-checks include `frontend/dist`. QA receipts are generated locally and not tracked here. CI does not
-regenerate evidence or establish native, full browser-suite, external-source, or
-release readiness. The focused map test uses deterministic fixtures and no external
-map services; run the full browser regression suite locally for broader journeys.
+[PR CI](.github/workflows/verify.yml) runs a focused, deterministic map check.
+Use the full browser regression suite to verify broader journeys.
 
-Browser tooling uses the root package and defaults to installed Chrome locally.
-CI installs Playwright's Chromium and sets `VOLTA_QA_CHROME` to its executable:
+Install the root browser tooling and run the relevant QA scripts:
 
 ```bash
 npm ci
@@ -99,9 +86,7 @@ is described in [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md).
 
 ### Refresh source-bound QA receipts
 
-The regression hash covers source, tests, configuration, workflow files, canonical
-data, and the built frontend. Finish those edits and build before recording final
-evidence. For a source change that invalidates receipts, use the generators below
+Finish changes and build before recording source-bound evidence. Run the generators
 from the repository root with the built app running at `http://127.0.0.1:8773`.
 Keep the previous evidence before the generators replace the `latest` files:
 
@@ -139,25 +124,8 @@ python3 scripts/qa_completion_audit.py --out qa/completion-audit-latest.json
 
 Preserve a failing run and report its `failed_ids`; do not replace its result by
 hand or describe a partial run as green. After a failure, the artifact and
-completion audits still provide useful diagnostics. A new source change or a
-different build requires fresh evidence. The default regression run excludes
-external canaries; the local API may still perform its normal permitted upstream
-GETs. Add `--include-external` only for that intended check scope. A consistent
-completion report can exit successfully with `complete=false`; `--strict` also
-requires full completion. TC-051/TC-056 need authentic manual evidence.
-
-## Repository map
-
-| Path | Purpose |
-| --- | --- |
-| `server.py`, `station_truth.py`, `community.py` | API, decision truth, and community evidence |
-| `frontend/` | React/Vite web client and PWA assets |
-| `ios/Volta/` | SwiftUI/MapKit client, StoreKit support, and native tests |
-| `data/` | Sample charger data ([data/README.md](data/README.md)), curated leads, source exclusions, local user data |
-| `scripts/`, `tests/`, `contracts/` | Ingestion, QA, unit tests, shared truth fixtures |
-| `qa/` | Test/defect ledgers and manual-test checklists; generated evidence stays local |
-| `deploy/` | Runtime/scheduler templates |
-| `docs/`, `plans/` | Technical references, release preparation, and historical work |
+completion audits still provide useful diagnostics. Add `--include-external` only when external canaries are in scope.
+Use `--strict` when you need the completion audit to require `complete=true`.
 
 ## Where to change behavior
 
@@ -172,24 +140,16 @@ requires full completion. TC-051/TC-056 need authentic manual evidence.
 | Native station facts and actions | [StationViews.swift](ios/Volta/Volta/StationViews.swift), [StationPresentation.swift](ios/Volta/Volta/StationPresentation.swift), [StationActions.swift](ios/Volta/Volta/StationActions.swift) | Native decision/presentation tests and affected Simulator journeys; see [ios/README.md](ios/README.md) |
 | QA orchestration and source binding | [qa_regression_suite.py](scripts/qa_regression_suite.py), [qa_revision.py](scripts/qa_revision.py) | `python3 -m unittest discover -s tests -p 'test_regression_suite.py'`; regenerate receipts after edits |
 
-## Find the relevant context
+## Project context
 
-- Product and engineering constraints: [backend contracts](docs/backend-engine.md).
-  Execution guidance and project skills stay outside this public repository.
-- Product goals: [GOAL_CONTRACT.md](GOAL_CONTRACT.md).
-- Work references: [plans/README.md](plans/README.md). Completed plans retain their
-  original paths for audit links; their old execution protocols are retired.
-- Current state: establish it from Git, the active PR/CI results, and locally
-  generated QA receipts; dated plans and reports are not current verification.
-- Client setup: [frontend/README.md](frontend/README.md), [ios/README.md](ios/README.md).
-- Backend: [docs/backend-engine.md](docs/backend-engine.md); source integration:
-  [docs/source-research-2026-07-17-free-first.md](docs/source-research-2026-07-17-free-first.md).
-- Operations and data refresh: [DEPLOY.md](DEPLOY.md).
-- Release: [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md), [docs/appstore/README.md](docs/appstore/README.md).
-
-Data refresh builds a candidate and checks its delta/canary before promotion. Use
-[DEPLOY.md](DEPLOY.md) for the existing dedicated-checkout workflow. Preserve local
-community data, caches, QA receipts, and unselected design assets.
+- [Product goals](GOAL_CONTRACT.md), [backend contracts](docs/backend-engine.md),
+  and [UI design](docs/design-system.md).
+- [Historical work index](plans/README.md). Verify current state from Git, CI
+  and receipts tied to the candidate.
+- [Frontend setup](frontend/README.md) and [iOS setup](ios/README.md).
+- Use the dedicated checkout in [DEPLOY.md](DEPLOY.md) for data refresh. Preserve
+  local community data, caches, QA receipts and unselected design assets.
+- Execution guidance and project skills stay private.
 
 ## License
 
