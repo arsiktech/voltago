@@ -2346,8 +2346,12 @@ def _endolla_page_text(fragment: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", fragment or ""))).strip()
 
 
-def validate_endolla_tariff_contract(tariff_html: str, faq_html: str) -> None:
-    """Pin every first-party fact required by the narrow €0.22 Endolla claim."""
+def validate_endolla_tariff_contract(tariff_html: str, faq_html: str) -> bool:
+    """Pin every first-party fact required by the narrow €0.22 Endolla claim.
+
+    Returns True when the FAQ publishes the 00:00–07:59 night window, False when it states
+    that day and night tariffs do not differ. Any other FAQ text raises.
+    """
     tariff = normalized_identity_text(_endolla_page_text(tariff_html))
     faq = normalized_identity_text(_endolla_page_text(faq_html))
     tariff_checks = {
@@ -2358,11 +2362,15 @@ def validate_endolla_tariff_contract(tariff_html: str, faq_html: str) -> None:
         "night tariff": r"\b0[.,]22\s*€\s*/\s*kwh\s+nocturn\b",
     }
     missing = [label for label, pattern in tariff_checks.items() if not re.search(pattern, tariff)]
+    no_split = re.search(
+        r"\bno hay diferencia entre la tarifa nocturna y la diurna\W+la tarifa de carga es la misma\b", faq)
     night_start = re.search(r"\b00(?::00|\s*h)\b", faq)
     night_end = re.search(r"\b0?7:59\b", faq)
-    if missing or not night_start or not night_end:
-        detail = ", ".join(missing + (["00:00 night start"] if not night_start else []) + (["07:59 night end"] if not night_end else []))
-        raise RuntimeError(f"Endolla official tariff contract changed or is incomplete: {detail}")
+    if not no_split:
+        missing += (["00:00 night start"] if not night_start else []) + (["07:59 night end"] if not night_end else [])
+    if missing:
+        raise RuntimeError(f"Endolla official tariff contract changed or is incomplete: {', '.join(missing)}")
+    return not no_split
 
 
 def parse_barcelona_endolla(
@@ -2379,7 +2387,30 @@ def parse_barcelona_endolla(
     faq_artifact: Optional[FetchArtifact] = None,
 ) -> List[Dict[str, Any]]:
     """Build only the exact conditional cheap Endolla case from CC BY station data."""
-    validate_endolla_tariff_contract(tariff_html, faq_html)
+    has_night_window = validate_endolla_tariff_contract(tariff_html, faq_html)
+    if has_night_window:
+        condition = (
+            "€0.22/kWh applies only to normal charging in a B:SM car park during 00:00–07:59 "
+            "with an eligible EcoVehicles or professional membership subscription; parking fees are separate."
+        )
+        tariff_evidence = "the official conditional B:SM night subscription tariff"
+        tariff_scope = "BSM normal charging; 00:00-07:59; eligible subscription"
+        faq_evidence = "Official FAQ defines the night window as 00:00–07:59 and keeps charging/access conditions separate from parking."
+        price_hours: Dict[str, Any] = {"valid_from": "00:00", "valid_until": "08:00"}
+    else:
+        condition = (
+            "Endolla's tariff page lists €0.22/kWh as the night rate for normal charging in a B:SM car park "
+            "with an eligible EcoVehicles or professional membership subscription, but its FAQ currently states "
+            "no day/night tariff difference and publishes no night hours. Verify the current rate in Endolla; "
+            "parking fees are separate."
+        )
+        tariff_evidence = "the official B:SM subscription night rate, for which Endolla publishes no hours"
+        tariff_scope = "BSM normal charging; listed night rate, no night hours published; eligible subscription"
+        faq_evidence = (
+            "Official FAQ currently states there is no difference between the night and day tariff "
+            "and that the charging rate is the same; it publishes no night hours."
+        )
+        price_hours = {"hours_unpublished": True}
     locations = _payload_rows(location_payload, "locations")
     if len(locations) < minimum_locations:
         raise RuntimeError(f"Barcelona Endolla location population shrank to {len(locations)} (<{minimum_locations})")
@@ -2446,10 +2477,6 @@ def parse_barcelona_endolla(
             continue
         address = location.get("address") or {}
         name = station_names[0] if station_names else f"Endolla B:SM — {address.get('address_string') or location.get('id')}"
-        condition = (
-            "€0.22/kWh applies only to normal charging in a B:SM car park during 00:00–07:59 "
-            "with an eligible EcoVehicles or professional membership subscription; parking fees are separate."
-        )
         latest_timestamp = max(timestamps, key=lambda value: _source_datetime(value) or datetime.min.replace(tzinfo=timezone.utc)) if timestamps else None
         before = len(out)
         add_record(
@@ -2467,7 +2494,7 @@ def parse_barcelona_endolla(
             max_power_kw=max((fnum(c.get("power_kw")) or 0 for c in connectors), default=0) or None,
             status="VERIFY",
             reliability="official-cheap",
-            evidence="CC BY 4.0 Endolla location and port-status datasets plus the official conditional B:SM night subscription tariff.",
+            evidence=f"CC BY 4.0 Endolla location and port-status datasets plus {tariff_evidence}.",
             parking_kind="paid_or_metered",
             parking_note="A separate B:SM car-park tariff applies; the €0.22 charging tariff does not include parking. Verify the current parking price and access before routing.",
             raw={
@@ -2477,7 +2504,7 @@ def parse_barcelona_endolla(
                 "last_seen": latest_timestamp,
                 "connector_status_fields": True,
                 "official_hardware_inventory": True,
-                "tariff_scope": "BSM normal charging; 00:00-07:59; eligible subscription",
+                "tariff_scope": tariff_scope,
             },
             connectors=connectors,
             port_count=len(connectors),
@@ -2517,7 +2544,7 @@ def parse_barcelona_endolla(
             {
                 "name": "Endolla official tariff-window and parking FAQ",
                 "url": BARCELONA_ENDOLLA_FAQ_URL,
-                "evidence": "Official FAQ defines the night window as 00:00–07:59 and keeps charging/access conditions separate from parking.",
+                "evidence": faq_evidence,
                 "source_fetched_at": faq_artifact.fetched_at if faq_artifact else row.get("source_fetched_at"),
             },
         ]
@@ -2525,11 +2552,13 @@ def parse_barcelona_endolla(
             "price": 0.22,
             "currency": "EUR",
             "unit": "kWh",
-            "valid_from": "00:00",
-            "valid_until": "08:00",
+            **price_hours,
             "source": "Endolla official conditional tariff",
             "human": condition,
         }]
+        if not has_night_window:
+            # No hours means no time-limited price notice in the apps; show the condition instead.
+            row["tariff_details"] = {"conditions": [condition]}
         row["charge_claim"] = {
             "type": "cheap",
             "source": "Endolla official conditional tariff",
@@ -3015,7 +3044,8 @@ def electromaps_existing_photo_match(records: List[Dict[str, Any]], detail: Dict
     for existing in records:
         if record_source_family(existing) == "electromaps":
             continue
-        if not existing.get("is_free") or (existing.get("access") or {}).get("level") == "restricted":
+        # A photo adds no access claim, so a free restricted charger keeps its match.
+        if not existing.get("is_free"):
             continue
         if ((existing.get("media") or {}).get("photo_status") == "public_photo_available"):
             continue

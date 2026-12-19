@@ -1363,6 +1363,8 @@ def day_allowed(days: Any, now: datetime) -> bool:
 
 
 def pricing_window_is_current(window: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    if window.get("hours_unpublished"):
+        return False  # A time-limited rate whose hours the source does not state is never "now".
     local_now = (now or datetime.now(MADRID_TZ)).astimezone(MADRID_TZ)
     start = clock_to_minutes(window.get("valid_from") or window.get("start_time"))
     end = clock_to_minutes(window.get("valid_until") or window.get("end_time"))
@@ -1402,6 +1404,8 @@ def pricing_window_label(window: Dict[str, Any]) -> str:
     end = window.get("valid_until") or window.get("end_time")
     if start or end:
         return f"{price_part} · {start or '00:00'}–{end or '24:00'}"
+    if window.get("hours_unpublished"):
+        return f"{price_part} · hours not published"
     return price_part
 
 
@@ -1427,6 +1431,8 @@ def normalize_pricing_window(raw: Dict[str, Any], *, default_unit: str = "kWh", 
     source_url = dict_pick(raw, "source_url", "url")
     if source_url:
         window["source_url"] = source_url
+    if raw.get("hours_unpublished") is True:
+        window["hours_unpublished"] = True
     window["label"] = pricing_window_label(window)
     return window
 
@@ -4538,7 +4544,7 @@ COMPACT_OVERVIEW_DROP_FIELDS = {
 }
 COMPACT_CONNECTOR_FIELDS = {"connector_id", "label", "type", "status", "power_kw", "count",
                             "evse_id", "external_evse_ids", "last_changed_at", "source_last_updated"}
-COMPACT_PRICING_FIELDS = {"valid_from", "valid_until", "days"}
+COMPACT_PRICING_FIELDS = {"valid_from", "valid_until", "days", "hours_unpublished"}
 
 
 def compact_station_for_ui(station: Dict[str, Any]) -> Dict[str, Any]:

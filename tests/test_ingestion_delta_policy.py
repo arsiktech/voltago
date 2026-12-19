@@ -67,6 +67,23 @@ class IngestionDeltaPolicyTests(unittest.TestCase):
         self.assertEqual(result["delta"]["merged_ids"], 1)
         self.assertEqual(result["delta"]["merged_sample"], [{"id": "old-ocm", "into": "endolla"}])
 
+    def test_electromaps_row_merged_into_a_registry_pin_is_proven_by_its_own_id(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import ingest_sources as ingestion
+        from qa_ingestion_delta import id_delta
+        old = {"id": "em-old", "source": "Electromaps web-map API", "lat": 39.48556, "lon": -0.45248,
+               "source_url": "https://map.electromaps.com/en/p/426761", "raw": {"electromaps_id": 426761}}
+
+        def pin(electromaps_id):
+            row = {"id": "dgt", "source": "DGT National Access Point charging registry", "lat": 39.4849, "lon": -0.4524,
+                   "source_url": "https://nap.dgt.es/", "raw": {"nap_site_id": "SITE"}}
+            ingestion.record_merged_ids(row, [row, {**old, "raw": {"electromaps_id": electromaps_id}}])
+            return row
+
+        self.assertEqual(id_delta([old], [pin(426761)])["missing_ids"], 0)
+        # Another Electromaps station at the same ID claim is still no proof.
+        self.assertEqual(id_delta([old], [pin(999)])["missing_ids"], 1)
+
     def test_merged_ids_claim_without_a_shared_source_id_stays_missing(self) -> None:
         old = row("old-ocm", "OpenChargeMap public snapshot", "https://map.openchargemap.io/?mode=details&id=52637")
         keep = row("kept", "OpenChargeMap public snapshot", "https://map.openchargemap.io/?mode=details&id=1")

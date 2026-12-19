@@ -27,6 +27,27 @@ class BarcelonaEndollaTests(unittest.TestCase):
     FAQ_HTML = """
         <p>El precio de las tarifas nocturnas se aplican de 00 h a las 7:59 de la mañana.</p>
     """
+    # Exact sentence on the live FAQ page since 28 November 2026.
+    UNIFIED_FAQ_HTML = """
+        <h3>¿Cuál es la franja horaria de las tarifas diurnas y nocturnas?</h3>
+        <p>Actualmente, no hay diferencia entre la tarifa nocturna y la diurna. La tarifa de carga es la misma.</p>
+    """
+    ONE_SITE = {
+        "locations": [{
+            "id": "one",
+            "coordinates": {"latitude": 41.41, "longitude": 2.17},
+            "address": {"address_string": "Aparcament Test", "locality": "Barcelona"},
+            "host": {"name": "B:SM Barcelona de Serveis Municipals"},
+            "stations": [{"id": "s1", "ports": [{
+                "id": "p1", "connector_type": "MENNEKES", "power_kw": 22.0,
+            }]}],
+            "onstreet_location": False,
+        }],
+    }
+
+    def parse_one_site(self, faq_html: str) -> dict:
+        return ingestion.parse_barcelona_endolla(
+            self.ONE_SITE, {"locations": []}, self.TARIFF_HTML, faq_html, minimum_locations=1)[0]
 
     @staticmethod
     def artifact(url: str, cache_name: str, fetched_at: str) -> ingestion.FetchArtifact:
@@ -304,6 +325,65 @@ class BarcelonaEndollaTests(unittest.TestCase):
                 "<p>Night hours are changing.</p>",
                 minimum_locations=1,
             )
+
+    def test_faq_without_a_day_night_split_publishes_no_invented_hours(self) -> None:
+        row = self.parse_one_site(self.UNIFIED_FAQ_HTML)
+
+        self.assertEqual((row["price_min"], row["status"], row["reliability"]), (0.22, "VERIFY", "official-cheap"))
+        self.assertEqual(row["access"]["level"], "restricted")
+        window = row["pricing"][0]
+        self.assertNotIn("valid_from", window)
+        self.assertNotIn("valid_until", window)
+        self.assertTrue(window["hours_unpublished"])
+        self.assertNotRegex(json.dumps(row, ensure_ascii=False), r"0?7:59|00:00[–-]")
+        condition = row["free_condition"]
+        for fact in ("night rate", "normal charging", "B:SM car park", "subscription",
+                     "no day/night tariff difference", "publishes no night hours", "Verify the current rate",
+                     "parking fees are separate"):
+            self.assertIn(fact, condition)
+        self.assertEqual(row["charge_claim"]["summary"], condition)
+        self.assertEqual(row["tariff_details"], {"conditions": [condition]})
+        self.assertIn("no night hours published", row["raw"]["tariff_scope"])
+        self.assertIn("no difference", row["sources"][3]["evidence"])
+
+    def test_unpublished_hours_never_read_as_a_price_valid_now(self) -> None:
+        item = server.enrich_station(self.parse_one_site(self.UNIFIED_FAQ_HTML), live=False)
+
+        self.assertTrue(item["is_cheap"])
+        self.assertIsNone(item["current_price_min"])
+        self.assertFalse(item["pricing"][0]["is_currently_valid"])
+        self.assertFalse(item["price_window_status"]["is_currently_within_standard"])
+        self.assertEqual(item["price_label"], "Cheap window €0.22/kWh · hours not published")
+        compact = server.compact_station_for_ui(item)
+        self.assertEqual(compact["pricing"], [{"hours_unpublished": True}])
+        self.assertFalse(compact["price_window_status"]["is_currently_within_standard"])
+
+    def test_faq_with_the_explicit_night_window_keeps_it(self) -> None:
+        for faq in (self.FAQ_HTML, "<p>Tarifa nocturna: de 00:00 a 07:59.</p>"):
+            with self.subTest(faq=faq):
+                row = self.parse_one_site(faq)
+                self.assertEqual((row["pricing"][0]["valid_from"], row["pricing"][0]["valid_until"]), ("00:00", "08:00"))
+                self.assertNotIn("hours_unpublished", row["pricing"][0])
+                self.assertNotIn("tariff_details", row)
+                self.assertIn("00:00–07:59", row["free_condition"])
+                self.assertEqual(row["raw"]["tariff_scope"], "BSM normal charging; 00:00-07:59; eligible subscription")
+
+    def test_any_other_faq_text_fails_closed(self) -> None:
+        for label, faq in {
+            "empty": "",
+            "unrelated": "<p>Night hours are changing.</p>",
+            "missing end time": "<p>La tarifa nocturna se aplica desde las 00:00.</p>",
+            "changed hours": "<p>La tarifa nocturna se aplica de 22:00 a 07:00.</p>",
+            "no difference, but no same-rate statement": "<p>No hay diferencia entre la tarifa nocturna y la diurna.</p>",
+            "same rate, but not about day and night": "<p>La tarifa de carga es la misma.</p>",
+        }.items():
+            with self.subTest(label), self.assertRaisesRegex(RuntimeError, "Endolla official tariff contract"):
+                self.parse_one_site(faq)
+
+    def test_unified_faq_does_not_relax_the_tariff_page_checks(self) -> None:
+        for fact in ("EcoVehicles", "subscripció mensual", "Aparcament BSM", "Normal", "0.22"):
+            with self.subTest(fact), self.assertRaisesRegex(RuntimeError, "Endolla official tariff contract"):
+                ingestion.validate_endolla_tariff_contract(self.TARIFF_HTML.replace(fact, ""), self.UNIFIED_FAQ_HTML)
 
 
 class MadridOfficialTests(unittest.TestCase):
