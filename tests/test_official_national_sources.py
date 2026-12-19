@@ -342,7 +342,7 @@ class BarcelonaEndollaTests(unittest.TestCase):
                      "parking fees are separate"):
             self.assertIn(fact, condition)
         self.assertEqual(row["charge_claim"]["summary"], condition)
-        self.assertEqual(row["tariff_details"], {"conditions": [condition]})
+        self.assertEqual(row["tariff_details"], {"conditions": ["Night subscription rate; hours not published"]})
         self.assertIn("no night hours published", row["raw"]["tariff_scope"])
         self.assertIn("no difference", row["sources"][3]["evidence"])
 

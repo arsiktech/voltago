@@ -2557,8 +2557,8 @@ def parse_barcelona_endolla(
             "human": condition,
         }]
         if not has_night_window:
-            # No hours means no time-limited price notice in the apps; show the condition instead.
-            row["tariff_details"] = {"conditions": [condition]}
+            # Short tag for the cards; the full condition is in free_condition and charge_claim.
+            row["tariff_details"] = {"conditions": ["Night subscription rate; hours not published"]}
         row["charge_claim"] = {
             "type": "cheap",
             "source": "Endolla official conditional tariff",
