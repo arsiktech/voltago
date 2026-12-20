@@ -1,7 +1,7 @@
 # Owner-authorized vehicle connection
 
-Volta Go can read an owner's authorized EV telemetry through Smartcar. The Python
-backend uses the standard library and fixed Smartcar HTTPS endpoints. This consent
+Volta Go can read an owner's authorized EV telemetry through fixed Smartcar
+HTTPS endpoints. This consent
 integration is separate from public station collection; it does not change
 `scripts/source_transport.py` or its station-source exceptions.
 
