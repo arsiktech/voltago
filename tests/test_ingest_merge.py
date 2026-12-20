@@ -1075,6 +1075,22 @@ class CrossSourceMergeTests(unittest.TestCase):
         self.assertIsNone(ing.electromaps_existing_photo_match([with_photo], detail, 38.96164, -0.14818))
         self.assertIsNone(ing.electromaps_existing_photo_match([official], detail, 38.98000, -0.14818))
 
+    def test_electromaps_photo_match_keeps_free_restricted_rows_but_not_paid_ones(self) -> None:
+        def municipal(price: float, level: str) -> dict:
+            return rec("m", "València municipal OpenData", "https://geoportal.valencia.es/arcgis/rest/services/EV/MapServer/0/500",
+                       38.961639, -0.148179, price=price, name="Municipal — Guardamar de la Safor",
+                       media={"photo_status": "no_public_photo", "photos": []}, access={"level": level})
+        detail = {
+            "name": "Guardamar de la Safor",
+            "image": {"l": "https://example.test/electromaps.jpg"},
+            "address": {"address": "Guardamar de la Safor", "city": "Guardamar de la Safor"},
+        }
+
+        free = municipal(0, "restricted")
+        self.assertIs(ing.electromaps_existing_photo_match([free], detail, 38.96164, -0.14818), free)
+        for level in ("restricted", "public"):
+            self.assertIsNone(ing.electromaps_existing_photo_match([municipal(0.22, level)], detail, 38.96164, -0.14818))
+
     def test_electromaps_photo_match_can_use_osm_operator_identity_tokens(self) -> None:
         osm = rec("o", "OpenStreetMap public tags", "https://www.openstreetmap.org/node/6255533878",
                   38.9215122, -0.1168462, price=0,
