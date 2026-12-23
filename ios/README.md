@@ -50,6 +50,15 @@ xcodebuild -project Volta.xcodeproj -scheme Volta \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro' build
 # or just open Volta.xcodeproj in Xcode and press Run
 ```
+`iPhone 17 Pro` and `OS=27.0` in these commands are examples; a newer Xcode may have
+neither. List what is installed with `xcrun simctl list devices available` and use any iOS 27
+iPhone. For example, run only the unit tests, serially, with no backend:
+```bash
+cd ios/Volta
+xcodebuild -project Volta.xcodeproj -scheme Volta \
+  -destination 'platform=iOS Simulator,name=iPhone 17,OS=27.3' \
+  -parallel-testing-enabled NO -only-testing:VoltaTests test
+```
 Debug builds share the Mac's loopback, so their default base URL
 `http://127.0.0.1:8773` works as-is. Grant location (or
 `xcrun simctl privacy <sim> grant location tech.arsik.volta`) and set a simulated
