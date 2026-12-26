@@ -169,6 +169,127 @@ class SeoPagesTests(unittest.TestCase):
         self.assertIn("Canarias te recarga", mainland_page)
         self.assertNotIn('href="/cargadores/adeje"', mainland_page)
 
+    def test_p1_displayed_max_price_uses_station_price_max(self) -> None:
+        multi = dict(
+            station("m1", price=0.25, sources=("MapaREVE public OCPI snapshot",)),
+            price_max=0.38,
+            pricing=[{"price": 0.25, "currency": "EUR", "unit": "kWh"},
+                     {"price": 0.38, "currency": "EUR", "unit": "kWh"}],
+        )
+        index = sp.SiteIndex([multi], "2026-11-27T18:38:35Z")
+        self.assertAlmostEqual(index.price_stats["paid"]["max_eur"], 0.38, places=4)
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        self.assertIn("0,38 €/kWh", page)
+        self.assertIn("19,00 €", page)  # 50 kWh * 0.38, not 12,50 €
+
+    def test_p1_median_skew_excludes_conditional_and_capped_tariffs_and_discloses_scope(self) -> None:
+        endolla_rows = [
+            {
+                **station(f"end{i}", city="Barcelona", price=0.22, sources=("Barcelona Endolla open data",)),
+                "charge_claim": {
+                    "type": "cheap",
+                    "source": "Endolla official conditional tariff",
+                    "price_min": 0.22,
+                    "summary": "€0.22/kWh applies only to normal charging in a B:SM car park during 00:00–07:59 with a subscription.",
+                },
+            }
+            for i in range(10)
+        ]
+        em_rows = [
+            station(f"em{i}", city="València", price=0.20, sources=("Electromaps web-map API",))
+            for i in range(10)
+        ]
+        unconditional = [
+            station("u1", price=0.40, sources=("MapaREVE public OCPI snapshot",)),
+            station("u2", price=0.45, sources=("MapaREVE public OCPI snapshot",)),
+            station("u3", price=0.50, sources=("MapaREVE public OCPI snapshot",)),
+        ]
+        index = sp.SiteIndex(endolla_rows + em_rows + unconditional, "2026-11-27T18:38:35Z")
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        self.assertNotIn("Mediana publicada", page)
+        self.assertIn('value="0.45"', page)
+        self.assertIn("0,25 €/kWh", page)
+        self.assertIn("Electromaps", page)
+        self.assertIn("condicional", page.lower())
+
+    def test_p2_subcent_tariff_multiplies_before_rounding(self) -> None:
+        s1 = station("sc1", price=0.30, sources=("MapaREVE public OCPI snapshot",))
+        s2 = station("sc2", price=0.31, sources=("MapaREVE public OCPI snapshot",))
+        index = sp.SiteIndex([s1, s2], "2026-11-27T18:38:35Z")
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        self.assertIn('value="0.305"', page)
+        self.assertIn("9,15 €", page)   # 30 kWh * 0.305
+        self.assertIn("15,25 €", page)  # 50 kWh * 0.305
+        self.assertNotIn("toFixed(2)", page.split("buttons.forEach")[1].split("});});")[0])
+
+        low = station("low1", price=0.035, sources=("València OpenData",))
+        low_index = sp.SiteIndex([low], "2026-11-27T18:38:35Z")
+        _, _, low_page, _ = sp.route(low_index, "/calculadora-coste-recarga/")
+        self.assertIn('value="0.035"', low_page)
+        self.assertIn("1,05 €", low_page)  # 30 kWh * 0.035, not 1,20 €
+
+    def test_p2_dc_charger_below_43kw_is_not_classified_as_ac(self) -> None:
+        dc24 = dict(
+            station("dc24", price=0.45, sources=("MapaREVE public OCPI snapshot",)),
+            connector_labels=["CCS2"],
+            max_power_kw=24,
+        )
+        index = sp.SiteIndex([dc24], "2026-11-27T18:38:35Z")
+        self.assertEqual(index.price_stats["ac"]["count"], 0)
+        self.assertEqual(index.price_stats["fast"]["count"], 1)
+
+    def test_p2_missing_source_fetch_date_does_not_substitute_catalogue_date(self) -> None:
+        undated = station("u1", price=0.35, sources=("Fuente Sin Fecha",))
+        index = sp.SiteIndex([undated], "2026-11-27T18:38:35Z")
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        sources_section = page.split("Fuentes que aportan estas tarifas", 1)[1]
+        self.assertNotIn(">2026-11-27<", sources_section)
+        self.assertIn("Fecha desconocida", sources_section)
+
+    def test_p2_competitor_claims_accurate_and_discloses_electromaps_data(self) -> None:
+        index = sp.SiteIndex(city_rows(5), "2026-11-27T18:38:35Z")
+        _, _, page, _ = sp.route(index, "/comparar/electromaps/")
+        self.assertIn("Apple CarPlay", page.split("Electromaps", 1)[1])
+        self.assertNotIn("No vende llave RFID propia generalista para Europa", page)
+        self.assertNotIn("consultar el mapa directamente en Apple CarPlay o Android Auto", page)
+        self.assertIn("EVgo", page)
+        self.assertIn("sin iniciar sesión", page)
+        # Must disclose that Volta Go also incorporates bounded Electromaps data
+        self.assertIn("atribuidos a Electromaps", page)
+
+    def test_p2_changelog_and_coverage_have_canonical_tags(self) -> None:
+        changelog = (ROOT / "frontend" / "public" / "changelog" / "index.html").read_text(encoding="utf-8")
+        coverage = (ROOT / "frontend" / "public" / "coverage" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<link rel="canonical" href="https://voltago.app/changelog/">', changelog)
+        self.assertIn('<link rel="canonical" href="https://voltago.app/coverage/">', coverage)
+
+    def test_p2_use_cases_island_city_mapping_and_user_facing_empty_copy(self) -> None:
+        rows = []
+        for i in range(6):
+            rows.append(dict(station(f"sct{i}", city="Santa Cruz de Tenerife", lat=28.46), lon=-16.25))
+        for i in range(5):
+            rows.append(dict(station(f"adj{i}", city="Adeje", lat=28.12), lon=-16.73))
+            rows.append(dict(station(f"tfn{i}", city="Tenerife", lat=28.30), lon=-16.50))
+            rows.append(dict(station(f"pdl{i}", city="Puerto de la", lat=28.41), lon=-16.55))
+            rows.append(dict(station(f"lp{i}", city="Santa Cruz de la Palma", lat=28.68), lon=-17.78))
+        # Province-mislabeled rows physically on La Palma
+        for i in range(2):
+            rows.append(dict(station(f"lpmis{i}", city="Santa Cruz de Tenerife", lat=28.65), lon=-17.85))
+        index = sp.SiteIndex(rows, "2026-11-27T18:38:35Z")
+        lp_city_keys = [ckey for ckey, _name, _cnt in index.canary_islands["la-palma"]["cities"]]
+        self.assertIn("santa-cruz-de-la-palma", lp_city_keys)
+        self.assertNotIn("santa-cruz-de-tenerife", lp_city_keys)
+        tf_city_keys = [ckey for ckey, _name, _cnt in index.canary_islands["tenerife"]["cities"]]
+        self.assertIn("santa-cruz-de-tenerife", tf_city_keys)
+        self.assertIn("adeje", tf_city_keys)
+        self.assertNotIn("tenerife", tf_city_keys)
+        self.assertNotIn("puerto-de-la", tf_city_keys)
+
+        # User-facing empty Canary state (no developer wording)
+        mainland_index = sp.SiteIndex(city_rows(5), "2026-10-07T10:38:22Z")
+        _, _, mainland_page, _ = sp.route(mainland_index, "/casos-de-uso/")
+        self.assertNotIn("En este entorno está cargado el conjunto de muestra", mainland_page)
+
     def test_one_publisher_with_two_datasets_is_one_family(self) -> None:
         record = station("e", sources=("Barcelona Endolla location/details open data", "Barcelona Endolla port-status open data"),
                          city="Barcelona")
