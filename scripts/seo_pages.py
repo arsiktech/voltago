@@ -10,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import math
 import os
 import re
+import statistics
 import unicodedata
 from collections import Counter, defaultdict
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -24,8 +26,35 @@ except ImportError:  # executed as a script from scripts/
 SITE_URL = os.environ.get("VOLTA_PUBLIC_URL", "https://voltago.app").rstrip("/")
 CITY_MIN_STATIONS = 5
 CITY_LIST_LIMIT = 400
+FAST_POWER_MIN_KW = 43.0
 # City labels that are not a place (placeholders, regions, address fragments).
 NOT_A_CITY = {"", "spain", "españa", "espana", "valencia province", "s/n", "sn", "?", "-"}
+# Static public pages already served with canonical trailing slashes.
+STATIC_SITEMAP_PATHS = ("/changelog/", "/coverage/")
+# Spanish informational and tool pages rendered by this module (canonical trailing slash).
+GUIDE_PATHS = ("/calculadora-coste-recarga/", "/comparar/electromaps/", "/casos-de-uso/")
+GUIDE_NORMALIZED = frozenset(path.rstrip("/") for path in GUIDE_PATHS)
+# Non-overlapping bounding boxes (south, west, north, east) for Canary Islands guides.
+CANARY_ISLANDS: Tuple[Tuple[str, str, Tuple[float, float, float, float]], ...] = (
+    ("tenerife", "Tenerife", (27.95, -16.95, 28.62, -16.10)),
+    ("gran-canaria", "Gran Canaria", (27.70, -15.85, 28.20, -15.32)),
+    ("lanzarote", "Lanzarote", (28.80, -13.92, 29.30, -13.35)),
+    ("fuerteventura", "Fuerteventura", (28.00, -14.55, 28.78, -13.78)),
+    ("la-palma", "La Palma", (28.43, -18.05, 28.87, -17.70)),
+    ("la-gomera", "La Gomera", (28.00, -17.36, 28.23, -17.09)),
+    ("el-hierro", "El Hierro", (27.62, -18.18, 27.86, -17.87)),
+)
+
+
+def handles_path(path: str) -> bool:
+    """Return True if this module serves the given request path."""
+    normalized = path.rstrip("/") or "/"
+    return (
+        normalized == "/sitemap.xml"
+        or normalized == "/cargadores"
+        or normalized in GUIDE_NORMALIZED
+        or path.startswith(("/cargadores/", "/cargador/"))
+    )
 
 
 def slugify(text: Any) -> str:
@@ -81,8 +110,48 @@ def city_label(record: Dict[str, Any]) -> Optional[str]:
     return city
 
 
+def _island_for(lat: float, lon: float) -> Optional[str]:
+    for key, _name, (south, west, north, east) in CANARY_ISLANDS:
+        if south <= lat <= north and west <= lon <= east:
+            return key
+    return None
+
+
+def _finite_positive(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) and val > 0 else None
+
+
+def _price_source(record: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    claim = record.get("charge_claim") or {}
+    source = str(claim.get("source") or record.get("source") or "Fuente pública").strip() or "Fuente pública"
+    fetched = next(
+        (entry.get("source_fetched_at") for entry in record.get("sources") or []
+         if isinstance(entry, dict) and entry.get("name") == source and entry.get("source_fetched_at")),
+        None,
+    ) or record.get("source_fetched_at")
+    return source, (_date(fetched) if fetched else None)
+
+
+def _summarize_prices(values: List[float]) -> Dict[str, Any]:
+    if not values:
+        return {"count": 0, "min_eur": None, "p25_eur": None, "median_eur": None, "p75_eur": None, "max_eur": None}
+    ordered = sorted(values)
+    n = len(ordered)
+    return {
+        "count": n,
+        "min_eur": round(ordered[0], 4),
+        "p25_eur": round(ordered[n // 4], 4),
+        "median_eur": round(float(statistics.median(ordered)), 4),
+        "p75_eur": round(ordered[(3 * (n - 1)) // 4], 4),
+        "max_eur": round(ordered[-1], 4),
+    }
+
+
 class SiteIndex:
-    """Cities and station pages for one data version, held as compact summaries."""
+    """Cities, station pages, and price/regional summaries for one data version."""
 
     def __init__(
         self,
@@ -98,28 +167,124 @@ class SiteIndex:
         spellings: Dict[str, Counter] = defaultdict(Counter)
         self.stations: Dict[str, Dict[str, Any]] = {}
         kept: Dict[str, Dict[str, Any]] = {}
+
+        total_spanish = 0
+        free_count = 0
+        paid_prices: List[float] = []
+        ac_prices: List[float] = []
+        fast_prices: List[float] = []
+        by_source_prices: Dict[str, List[float]] = defaultdict(list)
+        by_source_latest: Dict[str, str] = {}
+        free_sources: Counter = Counter()
+
+        island_acc: Dict[str, Dict[str, Any]] = {
+            key: {"key": key, "name": name, "total": 0, "free": 0, "fast": 0,
+                  "prices": [], "sources": Counter(), "city_keys": Counter()}
+            for key, name, _bbox in CANARY_ISLANDS
+        }
+
         for record in records:
-            if not isinstance(record.get("lat"), (int, float)) or not isinstance(record.get("lon"), (int, float)):
+            lat, lon = record.get("lat"), record.get("lon")
+            if isinstance(lat, bool) or isinstance(lon, bool) or not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
                 continue
             if not in_spain(record):
                 continue
+            total_spanish += 1
             compact = {key: record.get(key) for key in COMPACT_FIELDS}
             compact["families"] = count_families(record)
             compact["price_text"] = price_text(record)
             compact["page"] = has_page(record, compact["families"])
             compact["slug"] = station_slug(record)
             label = city_label(record)
-            if label:
-                key = slugify(label)
-                by_city[key].append(compact)
-                spellings[key][label] += 1
+            city_key = slugify(label) if label else None
+            if label and city_key:
+                by_city[city_key].append(compact)
+                spellings[city_key][label] += 1
             if compact["page"]:
                 self.stations[station_digest(record)] = compact
                 if lookup is None:
                     kept[str(record.get("id"))] = record
+
+            is_free = bool(record.get("is_free"))
+            price = None if is_free else _finite_positive(record.get("price_min"))
+            power = _finite_positive(record.get("max_power_kw"))
+            if is_free:
+                free_count += 1
+                src_name, _src_date = _price_source(record)
+                free_sources[src_name] += 1
+            elif price is not None:
+                paid_prices.append(price)
+                if power is not None:
+                    if power >= FAST_POWER_MIN_KW:
+                        fast_prices.append(price)
+                    else:
+                        ac_prices.append(price)
+                src_name, src_date = _price_source(record)
+                by_source_prices[src_name].append(price)
+                if src_date and src_date > by_source_latest.get(src_name, ""):
+                    by_source_latest[src_name] = src_date
+
+            island_key = _island_for(float(lat), float(lon))
+            if island_key is not None:
+                slot = island_acc[island_key]
+                slot["total"] += 1
+                if is_free:
+                    slot["free"] += 1
+                if power is not None and power >= FAST_POWER_MIN_KW:
+                    slot["fast"] += 1
+                if price is not None:
+                    slot["prices"].append(price)
+                for src in source_families(record):
+                    slot["sources"][src] += 1
+                if city_key:
+                    slot["city_keys"][city_key] += 1
+
         self.cities = {key: rows for key, rows in by_city.items() if len(rows) >= CITY_MIN_STATIONS}
         self.city_names = {key: spellings[key].most_common(1)[0][0] for key in self.cities}
         self._lookup = lookup or kept.get
+        self.total_spanish_stations = total_spanish
+        self.free_stations = free_count
+
+        source_rows = []
+        for src_name, vals in sorted(by_source_prices.items(), key=lambda item: (-len(item[1]), item[0].casefold())):
+            summary = _summarize_prices(vals)
+            source_rows.append({
+                "source": src_name,
+                "count": summary["count"],
+                "min_eur": summary["min_eur"],
+                "median_eur": summary["median_eur"],
+                "max_eur": summary["max_eur"],
+                "latest_fetched": by_source_latest.get(src_name),
+            })
+
+        self.price_stats: Dict[str, Any] = {
+            "total_spanish": total_spanish,
+            "free_count": free_count,
+            "paid": _summarize_prices(paid_prices),
+            "ac": _summarize_prices(ac_prices),
+            "fast": _summarize_prices(fast_prices),
+            "by_source": source_rows,
+            "free_sources": free_sources.most_common(6),
+        }
+
+        self.canary_islands: Dict[str, Dict[str, Any]] = {}
+        for key, _name, _bbox in CANARY_ISLANDS:
+            slot = island_acc[key]
+            linked_cities = [
+                (ckey, self.city_names[ckey], len(self.cities[ckey]))
+                for ckey, _cnt in slot["city_keys"].most_common()
+                if ckey in self.cities
+            ]
+            self.canary_islands[key] = {
+                "key": key,
+                "name": slot["name"],
+                "total": slot["total"],
+                "free": slot["free"],
+                "fast": slot["fast"],
+                "prices": _summarize_prices(slot["prices"]),
+                "top_sources": slot["sources"].most_common(6),
+                "cities": linked_cities,
+            }
 
     def city_of(self, record: Dict[str, Any]) -> Optional[str]:
         label = city_label(record)
@@ -166,15 +331,100 @@ def _hardware(record: Dict[str, Any]) -> str:
 
 STYLE = """
 :root{color-scheme:light dark}
+*{box-sizing:border-box}
 body{font:16px/1.55 system-ui,-apple-system,sans-serif;margin:0;color:#0e1512;background:#f5f6f4}
 main{max-width:860px;margin:0 auto;padding:24px 16px 48px}
-a{color:#0d6b37}h1{font-size:1.6rem;line-height:1.25;margin:.2em 0 .4em}
-.muted{color:#5a6560}.card{background:#fff;border:1px solid rgba(14,21,18,.1);border-radius:12px;padding:14px 16px;margin:10px 0}
-ul.list{list-style:none;padding:0}ul.list li{background:#fff;border:1px solid rgba(14,21,18,.1);border-radius:10px;padding:10px 14px;margin:8px 0}
-.cta{display:inline-block;background:#0e1512;color:#fff;padding:10px 16px;border-radius:10px;text-decoration:none;margin:4px 8px 4px 0}
-details{margin:6px 0}footer{margin-top:32px;font-size:.9rem}
-@media (prefers-color-scheme:dark){body{background:#0b0f0d;color:#edf1ee}.card,ul.list li{background:#141a17;border-color:rgba(237,241,238,.12)}a{color:#5fd393}.muted{color:#9aa59f}.cta{background:#edf1ee;color:#0b0f0d}}
+a{color:#0d6b37;text-underline-offset:.18em}
+a:focus-visible,button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid #0e1512;outline-offset:2px}
+h1{font-size:1.65rem;line-height:1.22;margin:.25em 0 .45em}
+h2{font-size:1.25rem;line-height:1.3;margin:1.6em 0 .5em}
+h3{font-size:1.05rem;line-height:1.35;margin:1.1em 0 .35em}
+p{margin:0 0 .85em}
+.muted{color:#5a6560}
+.topnav{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;padding-bottom:14px;margin-bottom:18px;border-bottom:1px solid rgba(14,21,18,.1);font-size:.94rem}
+.topnav a{display:inline-flex;align-items:center;min-height:44px;text-decoration:none}
+.topnav a:hover{text-decoration:underline}
+.topnav .brand{font-weight:700;color:inherit;margin-right:auto}
+.topnav a[aria-current="page"]{font-weight:700;text-decoration:underline}
+.card{background:#fff;border:1px solid rgba(14,21,18,.1);border-radius:12px;padding:16px;margin:12px 0}
+.notice{border-left:3px solid #0d6b37;background:rgba(13,107,55,.06);border-radius:0 10px 10px 0;padding:10px 14px;margin:12px 0;font-size:.95rem}
+ul.list{list-style:none;padding:0;margin:10px 0}
+ul.list li{background:#fff;border:1px solid rgba(14,21,18,.1);border-radius:10px;padding:10px 14px;margin:8px 0}
+ul.bullets{padding-left:1.25rem;margin:.4em 0 .9em}
+ul.bullets li+li{margin-top:.4em}
+.cta{display:inline-flex;align-items:center;min-height:44px;background:#0e1512;color:#fff;padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:600;margin:4px 8px 4px 0}
+.cta.secondary{background:#fff;color:#0e1512;border:1px solid rgba(14,21,18,.2)}
+.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:12px 0}
+.metric{background:#fff;border:1px solid rgba(14,21,18,.1);border-radius:12px;padding:12px 14px}
+.metric dt{font-size:.82rem;color:#5a6560;margin:0}
+.metric dd{font-size:1.35rem;font-weight:700;font-variant-numeric:tabular-nums;margin:4px 0 0}
+.form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0}
+.field{display:flex;flex-direction:column;gap:6px}
+.field label{font-size:.9rem;font-weight:600}
+.field input{min-height:44px;padding:8px 12px;border:1px solid rgba(14,21,18,.24);border-radius:10px;background:#fff;color:#0e1512;font:inherit;font-variant-numeric:tabular-nums;width:100%}
+.presets{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 6px}
+.preset-btn{min-height:40px;padding:6px 12px;border-radius:999px;border:1px solid rgba(14,21,18,.2);background:#f5f6f4;color:#0e1512;font:inherit;font-size:.88rem;cursor:pointer}
+.preset-btn[aria-pressed="true"]{background:#0d6b37;border-color:#0d6b37;color:#fff;font-weight:600}
+.result-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px}
+.result-box{background:#f5f6f4;border:1px solid rgba(14,21,18,.1);border-radius:10px;padding:12px 14px}
+.result-label{font-size:.82rem;color:#5a6560}
+.result-value{font-size:1.45rem;font-weight:700;font-variant-numeric:tabular-nums;margin-top:2px}
+.table-wrap{overflow-x:auto;border:1px solid rgba(14,21,18,.1);border-radius:12px;background:#fff;margin:12px 0}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:.94rem}
+th,td{padding:11px 13px;border-bottom:1px solid rgba(14,21,18,.1);vertical-align:top}
+thead th{background:rgba(14,21,18,.04);font-size:.85rem;font-weight:700}
+tbody tr:last-child>*{border-bottom:0}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.chip{display:inline-flex;align-items:center;min-height:40px;padding:6px 12px;border-radius:999px;border:1px solid rgba(14,21,18,.14);background:#fff;text-decoration:none;font-size:.92rem}
+details{margin:6px 0}
+footer{margin-top:36px;padding-top:16px;border-top:1px solid rgba(14,21,18,.1);font-size:.9rem}
+@media (max-width:640px){
+  .metrics,.form-grid,.result-grid{grid-template-columns:1fr}
+  .topnav .brand{flex-basis:100%;margin-right:0}
+}
+@media (prefers-color-scheme:dark){
+  body{background:#0b0f0d;color:#edf1ee}
+  a{color:#5fd393}
+  a:focus-visible,button:focus-visible,input:focus-visible,summary:focus-visible{outline-color:#edf1ee}
+  .muted,.metric dt,.result-label{color:#9aa59f}
+  .topnav,footer{border-color:rgba(237,241,238,.12)}
+  .card,ul.list li,.metric,.table-wrap,.chip,.cta.secondary{background:#141a17;border-color:rgba(237,241,238,.14);color:#edf1ee}
+  .notice{border-color:#5fd393;background:rgba(95,211,147,.08)}
+  .field input,.preset-btn,.result-box{background:#0b0f0d;border-color:rgba(237,241,238,.2);color:#edf1ee}
+  .preset-btn[aria-pressed="true"]{background:#5fd393;border-color:#5fd393;color:#0b0f0d}
+  thead th{background:rgba(237,241,238,.06)}
+  th,td{border-color:rgba(237,241,238,.12)}
+  .cta{background:#edf1ee;color:#0b0f0d}
+}
 """
+
+
+def _eur(value: Optional[float]) -> str:
+    return "—" if value is None else f"{value:.2f}".replace(".", ",") + " €"
+
+
+def _eur_kwh(value: Optional[float]) -> str:
+    return "—" if value is None else f"{value:.2f}".replace(".", ",") + " €/kWh"
+
+
+def _int(value: int) -> str:
+    return f"{int(value):,}".replace(",", ".")
+
+
+def _nav(current: str) -> str:
+    links = (
+        ("/cargadores", "Ciudades"),
+        ("/calculadora-coste-recarga/", "Calculadora"),
+        ("/comparar/electromaps/", "Comparativa"),
+        ("/casos-de-uso/", "Casos de uso"),
+        ("/coverage/", "Cobertura"),
+    )
+    items = ['<a class="brand" href="/">Volta Go</a>']
+    for href, label in links:
+        attr = ' aria-current="page"' if href == current else ""
+        items.append(f'<a href="{href}"{attr}>{_e(label)}</a>')
+    return f'<nav class="topnav" aria-label="Navegación de Volta Go">{"".join(items)}</nav>'
 
 
 def _page(title: str, description: str, path: str, body: str, json_ld: Optional[Dict[str, Any]] = None) -> str:
@@ -192,7 +442,12 @@ def _page(title: str, description: str, path: str, body: str, json_ld: Optional[
         f"<body><main>{body}"
         '<footer class="muted">Volta Go reúne fuentes públicas de puntos de recarga en España. '
         "La disponibilidad en directo y los precios se comprueban en la app y en el punto de recarga. "
-        '<a href="/cargadores">Todas las ciudades</a> · <a href="/">Abrir Volta Go</a></footer>'
+        '<a href="/cargadores">Todas las ciudades</a> · '
+        '<a href="/calculadora-coste-recarga/">Calculadora de coste</a> · '
+        '<a href="/comparar/electromaps/">Comparativa</a> · '
+        '<a href="/casos-de-uso/">Casos de uso</a> · '
+        '<a href="/coverage/">Cobertura y fuentes</a> · '
+        '<a href="/">Abrir Volta Go</a></footer>'
         "</main></body></html>"
     )
 
@@ -282,9 +537,437 @@ def render_station(index: SiteIndex, digest: str) -> Optional[str]:
                  f"/cargador/{slug}", body, json_ld)
 
 
+def render_calculator(index: SiteIndex) -> str:
+    stats = index.price_stats
+    paid = stats["paid"]
+    ac = stats["ac"]
+    fast = stats["fast"]
+    free_count = stats["free_count"]
+    data_date = _date(index.generated_at)
+
+    # Every preset tariff comes exclusively from the loaded dataset; zero invented prices.
+    presets: List[Tuple[str, float, str]] = []
+    if paid["count"] > 0 and paid["median_eur"] is not None:
+        presets.append((
+            f"Mediana publicada ({_eur_kwh(paid['median_eur'])})",
+            paid["median_eur"],
+            f"Mediana de {_int(paid['count'])} estaciones en España con tarifa €/kWh publicada en el catálogo del {data_date}.",
+        ))
+    if ac["count"] > 0 and ac["median_eur"] is not None:
+        presets.append((
+            f"AC &lt;43 kW ({_eur_kwh(ac['median_eur'])})",
+            ac["median_eur"],
+            f"Mediana de {_int(ac['count'])} estaciones con potencia publicada inferior a 43 kW (datos del {data_date}).",
+        ))
+    if fast["count"] > 0 and fast["median_eur"] is not None:
+        presets.append((
+            f"Rápida ≥43 kW ({_eur_kwh(fast['median_eur'])})",
+            fast["median_eur"],
+            f"Mediana de {_int(fast['count'])} estaciones con potencia publicada de 43 kW o más (datos del {data_date}).",
+        ))
+    if paid["count"] > 1 and paid["min_eur"] is not None and paid["min_eur"] != paid["median_eur"]:
+        presets.append((
+            f"Mínima publicada ({_eur_kwh(paid['min_eur'])})",
+            paid["min_eur"],
+            f"Tarifa numérica más baja publicada en el catálogo cargado del {data_date}.",
+        ))
+    if free_count > 0:
+        presets.append((
+            "Gratis (0,00 €/kWh)",
+            0.0,
+            f"{_int(free_count)} puntos constan como gratuitos según alguna fuente del catálogo del {data_date}. Comprueba condiciones de acceso o aparcamiento.",
+        ))
+
+    default_kwh = 30.0
+    default_consumption = 16.0
+    default_price: Optional[float] = round(presets[0][1], 2) if presets else None
+    default_basis = presets[0][2] if presets else (
+        f"El catálogo cargado del {data_date} no contiene tarifas numéricas por kWh. "
+        "Introduce la tarifa €/kWh que publique el operador de tu estación."
+    )
+
+    initial_cost = _eur(default_kwh * default_price) if default_price is not None else "—"
+    initial_km = f"{round((default_kwh / default_consumption) * 100)} km"
+    initial_per_100 = _eur(default_consumption * default_price) if default_price is not None else "—"
+    price_attr = f"{default_price:.2f}" if default_price is not None else ""
+
+    preset_buttons = ""
+    if presets:
+        btns = []
+        for idx, (label, val, basis) in enumerate(presets):
+            pressed = "true" if idx == 0 else "false"
+            btns.append(
+                f'<button type="button" class="preset-btn" data-price="{val:.4f}" '
+                f'data-basis="{_e(basis)}" aria-pressed="{pressed}">{label}</button>'
+            )
+        preset_buttons = (
+            '<div class="presets" role="group" aria-label="Tarifas de referencia del catálogo de Volta Go">'
+            + "".join(btns)
+            + "</div>"
+        )
+
+    metrics_html = (
+        '<dl class="metrics">'
+        f'<div class="metric"><dt>Estaciones con tarifa €/kWh</dt><dd>{_int(paid["count"])}</dd></div>'
+        f'<div class="metric"><dt>Mediana publicada</dt><dd>{_eur_kwh(paid["median_eur"])}</dd></div>'
+        f'<div class="metric"><dt>Puntos gratuitos reportados</dt><dd>{_int(free_count)}</dd></div>'
+        "</dl>"
+    )
+
+    ref_table_html = ""
+    if paid["count"] > 0 and paid["min_eur"] is not None and paid["median_eur"] is not None and paid["max_eur"] is not None:
+        ref_rows = []
+        for kwh in (10, 25, 50):
+            ref_rows.append(
+                f"<tr><th scope=\"row\">{kwh} kWh</th>"
+                f"<td class=\"num\">{_eur(kwh * paid['min_eur'])}</td>"
+                f"<td class=\"num\">{_eur(kwh * paid['median_eur'])}</td>"
+                f"<td class=\"num\">{_eur(kwh * paid['max_eur'])}</td></tr>"
+            )
+        ref_table_html = (
+            "<h2>Costes orientativos con los datos publicados</h2>"
+            f"<p class=\"muted\">Calculados multiplicando kWh por el mínimo ({_eur_kwh(paid['min_eur'])}), "
+            f"la mediana ({_eur_kwh(paid['median_eur'])}) y el máximo ({_eur_kwh(paid['max_eur'])}) "
+            f"de las {_int(paid['count'])} estaciones en España con tarifa por kWh en el catálogo del {data_date}.</p>"
+            '<div class="table-wrap" role="region" aria-label="Costes orientativos según tarifas publicadas" tabindex="0">'
+            "<table><thead><tr><th scope=\"col\">Energía cargada</th>"
+            f"<th scope=\"col\" class=\"num\">Mínimo ({_eur_kwh(paid['min_eur'])})</th>"
+            f"<th scope=\"col\" class=\"num\">Mediana ({_eur_kwh(paid['median_eur'])})</th>"
+            f"<th scope=\"col\" class=\"num\">Máximo ({_eur_kwh(paid['max_eur'])})</th></tr></thead>"
+            f"<tbody>{''.join(ref_rows)}</tbody></table></div>"
+        )
+
+    source_table_html = ""
+    if stats["by_source"]:
+        src_rows = []
+        for row in stats["by_source"][:12]:
+            dated = row["latest_fetched"] or data_date
+            src_rows.append(
+                f"<tr><th scope=\"row\">{_e(row['source'])}</th>"
+                f"<td class=\"num\">{_int(row['count'])}</td>"
+                f"<td class=\"num\">{_eur_kwh(row['min_eur'])} – {_eur_kwh(row['max_eur'])}</td>"
+                f"<td class=\"num\">{_eur_kwh(row['median_eur'])}</td>"
+                f"<td class=\"num\">{_e(dated)}</td></tr>"
+            )
+        source_table_html = (
+            "<h2>Fuentes que aportan estas tarifas</h2>"
+            "<p class=\"muted\">Solo se incluyen estaciones en España cuya fuente publica una tarifa numérica por kWh. "
+            "Los puntos sin precio publicado nunca se estiman ni se cuentan como gratuitos.</p>"
+            '<div class="table-wrap" role="region" aria-label="Fuentes con tarifas publicadas" tabindex="0">'
+            "<table><thead><tr><th scope=\"col\">Fuente</th><th scope=\"col\" class=\"num\">Estaciones</th>"
+            "<th scope=\"col\" class=\"num\">Rango</th><th scope=\"col\" class=\"num\">Mediana</th>"
+            "<th scope=\"col\" class=\"num\">Fecha</th></tr></thead>"
+            f"<tbody>{''.join(src_rows)}</tbody></table></div>"
+        )
+    else:
+        source_table_html = (
+            "<h2>Origen de los datos</h2>"
+            f"<p class=\"muted\">En el conjunto de datos cargado ({data_date}) no hay estaciones con tarifa numérica de pago por kWh. "
+            "Puedes introducir manualmente cualquier tarifa €/kWh o consultar el inventario de fuentes en "
+            '<a href="/coverage/">Cobertura y fuentes</a>.</p>'
+        )
+
+    calc_script = (
+        "<script>(function(){"
+        "var kwhEl=document.getElementById('calc-kwh');"
+        "var priceEl=document.getElementById('calc-price');"
+        "var consEl=document.getElementById('calc-cons');"
+        "var costOut=document.getElementById('out-cost');"
+        "var kmOut=document.getElementById('out-km');"
+        "var per100Out=document.getElementById('out-per100');"
+        "var basisEl=document.getElementById('calc-basis');"
+        "var buttons=Array.prototype.slice.call(document.querySelectorAll('.preset-btn'));"
+        "function parseNum(el){var v=parseFloat(String(el.value||'').replace(',','.'));return isFinite(v)&&v>=0?v:null;}"
+        "function fmtEur(v){return v===null?'—':v.toFixed(2).replace('.',',')+' €';}"
+        "function update(){"
+        "var kwh=parseNum(kwhEl),price=parseNum(priceEl),cons=parseNum(consEl);"
+        "costOut.textContent=(kwh!==null&&price!==null)?fmtEur(kwh*price):'—';"
+        "kmOut.textContent=(kwh!==null&&cons!==null&&cons>0)?Math.round((kwh/cons)*100)+' km':'—';"
+        "per100Out.textContent=(price!==null&&cons!==null&&cons>0)?fmtEur(cons*price):'—';"
+        "}"
+        "buttons.forEach(function(btn){btn.addEventListener('click',function(){"
+        "priceEl.value=parseFloat(btn.getAttribute('data-price')).toFixed(2);"
+        "basisEl.textContent=btn.getAttribute('data-basis')||'';"
+        "buttons.forEach(function(b){b.setAttribute('aria-pressed',b===btn?'true':'false');});"
+        "update();"
+        "});});"
+        "priceEl.addEventListener('input',function(){"
+        "buttons.forEach(function(b){b.setAttribute('aria-pressed','false');});"
+        "basisEl.textContent='Tarifa personalizada introducida manualmente.';"
+        "update();"
+        "});"
+        "kwhEl.addEventListener('input',update);"
+        "consEl.addEventListener('input',update);"
+        "update();"
+        "})();</script>"
+    )
+
+    body = (
+        _nav("/calculadora-coste-recarga/")
+        + "<h1>Calculadora de coste de recarga de coche eléctrico</h1>"
+        + f"<p>Estima cuánto cuesta cargar tu coche eléctrico usando las tarifas por kWh publicadas en el catálogo de Volta Go "
+        + f"(datos del {data_date}) o la tarifa exacta del operador que vayas a utilizar.</p>"
+        + metrics_html
+        + '<section class="card" aria-labelledby="calc-heading">'
+        + '<h2 id="calc-heading" style="margin-top:0">Calcula tu sesión</h2>'
+        + (f"<p class=\"muted\">Elige una referencia real del catálogo o escribe tu propia tarifa en €/kWh:</p>{preset_buttons}" if presets else "")
+        + '<form id="charge-calc" onsubmit="return false">'
+        + '<div class="form-grid">'
+        + '<div class="field"><label for="calc-kwh">Energía a cargar (kWh)</label>'
+        + f'<input id="calc-kwh" type="number" inputmode="decimal" min="0" step="1" value="{int(default_kwh)}"></div>'
+        + '<div class="field"><label for="calc-price">Tarifa (€/kWh)</label>'
+        + f'<input id="calc-price" type="number" inputmode="decimal" min="0" step="0.01" value="{_e(price_attr)}" placeholder="0,00"></div>'
+        + '<div class="field"><label for="calc-cons">Consumo medio (kWh/100 km)</label>'
+        + f'<input id="calc-cons" type="number" inputmode="decimal" min="1" step="0.5" value="{int(default_consumption)}"></div>'
+        + "</div></form>"
+        + f'<p id="calc-basis" class="muted" style="font-size:.9rem">{_e(default_basis)}</p>'
+        + '<div class="result-grid" role="status" aria-live="polite">'
+        + f'<div class="result-box"><div class="result-label">Coste estimado</div><div id="out-cost" class="result-value">{initial_cost}</div></div>'
+        + f'<div class="result-box"><div class="result-label">Autonomía aproximada</div><div id="out-km" class="result-value">{initial_km}</div></div>'
+        + f'<div class="result-box"><div class="result-label">Coste por 100 km</div><div id="out-per100" class="result-value">{initial_per_100}</div></div>'
+        + "</div>"
+        + '<noscript><p class="muted" style="margin-top:10px">Activa JavaScript para recalcular al instante; abajo tienes los costes precalculados con los datos publicados.</p></noscript>'
+        + '<div class="notice"><strong>Qué no incluye este cálculo:</strong> posibles tarifas de aparcamiento, cobros por minuto, cuotas de inicio de sesión o recargos por ocupación. Volta Go no cobra ni inicia recargas; comprueba siempre el precio final en la app del operador antes de enchufar.</div>'
+        + "</section>"
+        + ref_table_html
+        + source_table_html
+        + '<p><a class="cta" href="/">Buscar puntos por precio en el mapa</a>'
+        + '<a class="cta secondary" href="/cargadores">Ver ciudades en España</a></p>'
+        + calc_script
+    )
+    json_ld = {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "Calculadora de coste de recarga de coche eléctrico | Volta Go",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "Web",
+        "inLanguage": "es",
+        "url": f"{SITE_URL}/calculadora-coste-recarga/",
+    }
+    return _page(
+        "Calculadora de coste de recarga de coche eléctrico | Volta Go",
+        "Calcula el coste de recargar un coche eléctrico con las tarifas por kWh publicadas en las fuentes de Volta Go en España.",
+        "/calculadora-coste-recarga/",
+        body,
+        json_ld,
+    )
+
+
+def render_compare_electromaps(index: SiteIndex) -> str:
+    body = (
+        _nav("/comparar/electromaps/")
+        + "<h1>Volta Go frente a Electromaps y PlugShare</h1>"
+        + "<p>Comparativa honesta de qué resuelve cada herramienta para buscar cargadores de coche eléctrico en España, "
+        + "dónde es más fuerte cada una y qué limitaciones tiene Volta Go.</p>"
+        + '<div class="notice"><strong>En resumen:</strong> Volta Go es un mapa gratuito sin registro centrado en reunir registros oficiales y datos abiertos con fuente y fecha en cada precio, pero <strong>no inicia ni cobra recargas</strong>. Si necesitas pagar desde la misma app o usar llavero RFID, Electromaps cubre ese paso; si buscas reseñas y <em>check-ins</em> globales con CarPlay o Android Auto, PlugShare destaca ahí.</div>'
+        + "<h2>Comparativa directa</h2>"
+        + '<div class="table-wrap" role="region" aria-label="Comparativa entre Volta Go, Electromaps y PlugShare" tabindex="0">'
+        + "<table><thead><tr>"
+        + '<th scope="col">Criterio</th>'
+        + '<th scope="col">Volta Go</th>'
+        + '<th scope="col">Electromaps</th>'
+        + '<th scope="col">PlugShare</th>'
+        + "</tr></thead><tbody>"
+        + "<tr><th scope=\"row\">Qué hace mejor</th>"
+        + "<td>Buscar cargadores y comparar precios publicados con fuente y fecha explícitas, sin crear cuenta.</td>"
+        + "<td>Localizar puntos y activar/pagar recargas en su red compatible en España y Europa.</td>"
+        + "<td>Mapa colaborativo internacional con gran volumen de <em>check-ins</em>, fotos y avisos de conductores.</td></tr>"
+        + "<tr><th scope=\"row\">Iniciar y pagar recarga</th>"
+        + "<td><strong>No.</strong> Enlaza a la fuente o al operador; no procesa pagos ni activa sesiones.</td>"
+        + "<td><strong>Sí</strong> en estaciones compatibles mediante la app o llavero/tarjeta RFID (Electropass).</td>"
+        + "<td>Ofrece <em>Pay with PlugShare</em> en puntos participantes; en el resto funciona como directorio comunitario.</td></tr>"
+        + "<tr><th scope=\"row\">Cuenta obligatoria para explorar</th>"
+        + "<td>No. Búsqueda, mapa y filtros funcionan sin registro.</td>"
+        + "<td>Navegación básica disponible; hace falta cuenta para pagar sesiones, historial y favoritos.</td>"
+        + "<td>Mapa consultable; requiere cuenta para publicar <em>check-ins</em>, guardar viajes o pagar en puntos compatibles.</td></tr>"
+        + "<tr><th scope=\"row\">Transparencia de fuentes y precios</th>"
+        + "<td>Cada precio muestra su fuente y fecha; un precio desconocido nunca se marca como gratis y el aparcamiento se separa de la recarga. Inventario público en <a href=\"/coverage/\">/coverage/</a>.</td>"
+        + "<td>Combina datos de operadores conectados y aportaciones de su comunidad; las tarifas dependen del operador y del método de pago.</td>"
+        + "<td>Principalmente reportes de la comunidad y datos de redes; la precisión del precio depende de los avisos recientes.</td></tr>"
+        + "<tr><th scope=\"row\">Estado en tiempo real</th>"
+        + "<td>Limitado a feeds públicos conectados (p. ej. MapaREVE, Barcelona Endolla o Spirii AFIR España); el resto son datos de catálogo.</td>"
+        + "<td>Estado en tiempo real en estaciones conectadas a su plataforma de interoperabilidad.</td>"
+        + "<td>Estado en redes compatibles complementado con <em>check-ins</em> recientes de usuarios.</td></tr>"
+        + "<tr><th scope=\"row\">Llavero o tarjeta RFID</th>"
+        + "<td>No vende ni gestiona llaves RFID.</td>"
+        + "<td>Sí (Electropass físico en formato llavero o tarjeta; consulta precio vigente en su tienda oficial).</td>"
+        + "<td>No vende llave RFID propia generalista para Europa.</td></tr>"
+        + "<tr><th scope=\"row\">Plataformas</th>"
+        + "<td>Web / PWA en voltago.app y app nativa para iPhone.</td>"
+        + "<td>Web, iOS y Android.</td>"
+        + "<td>Web, iOS, Android, Apple CarPlay y Android Auto.</td></tr>"
+        + "</tbody></table></div>"
+        + "<h2>Cuándo conviene usar cada una</h2>"
+        + '<div class="card"><h3>Elige Volta Go si…</h3>'
+        + '<ul class="bullets">'
+        + "<li>Quieres comprobar rápido qué puntos públicos, municipales o gratuitos existen en una zona de España sin crear una cuenta.</li>"
+        + "<li>Prefieres ver <strong>de qué fuente oficial sale cada dato y de qué fecha es</strong> (DGT NAP, MapaREVE, Canarias te recarga, Endolla, València, Madrid, Zaragoza, ICAEN, Navarra, Castilla y León, OpenStreetMap) antes de conducir hasta allí.</li>"
+        + "<li>Quieres filtrar por tope en €/kWh sin que los cargadores con tarifa desconocida se cuelen como gratuitos.</li>"
+        + "</ul></div>"
+        + '<div class="card"><h3>Elige Electromaps si…</h3>'
+        + '<ul class="bullets">'
+        + "<li>Quieres localizar un cargador y <strong>empezar y pagar la carga</strong> desde la misma aplicación o con un llavero RFID (Electropass) en redes compatibles.</li>"
+        + "<li>Necesitas consultar reseñas de una comunidad consolidada en España y Europa o descargar facturas de tus sesiones.</li>"
+        + "</ul></div>"
+        + '<div class="card"><h3>Elige PlugShare si…</h3>'
+        + '<ul class="bullets">'
+        + "<li>Viajas con frecuencia fuera de España y quieres apoyarte en un gran histórico de <em>check-ins</em> y fotos de otros conductores.</li>"
+        + "<li>Te resulta clave usar planificador de rutas o consultar el mapa directamente en Apple CarPlay o Android Auto.</li>"
+        + "</ul></div>"
+        + "<h2>Por qué muchos conductores combinan más de una app</h2>"
+        + "<p>Ningún directorio cubre el 100 % de los operadores ni garantiza que un poste no haya fallado hace cinco minutos. "
+        + "Un flujo habitual es descubrir opciones baratas o gratuitas y verificar fuentes oficiales en Volta Go, estimar el coste en la "
+        + '<a href="/calculadora-coste-recarga/">calculadora de recarga</a> y abrir la app del operador (o una app de pago como Electromaps) al llegar al punto.</p>'
+        + '<p class="muted">Comparativa revisada en diciembre de 2026. Las funciones, cobertura y tarifas de Electromaps y PlugShare pueden cambiar; '
+        + 'consulta siempre <a href="https://www.electromaps.com/" rel="nofollow noopener">electromaps.com</a> y '
+        + '<a href="https://www.plugshare.com/" rel="nofollow noopener">plugshare.com</a> para confirmar sus condiciones actuales.</p>'
+        + '<p><a class="cta" href="/">Abrir el mapa de Volta Go</a>'
+        + '<a class="cta secondary" href="/coverage/">Ver fuentes y límites de Volta Go</a></p>'
+    )
+    return _page(
+        "Volta Go frente a Electromaps y PlugShare | Comparativa honesta",
+        "Comparativa clara entre Volta Go, Electromaps y PlugShare para encontrar puntos de recarga en España: fuentes, pagos, registro y límites.",
+        "/comparar/electromaps/",
+        body,
+    )
+
+
+def render_use_cases(index: SiteIndex) -> str:
+    data_date = _date(index.generated_at)
+    tenerife = index.canary_islands["tenerife"]
+    canarias_total = sum(island["total"] for island in index.canary_islands.values())
+    canarias_free = sum(island["free"] for island in index.canary_islands.values())
+    canarias_fast = sum(island["fast"] for island in index.canary_islands.values())
+
+    if canarias_total > 0:
+        tenerife_summary = (
+            '<dl class="metrics">'
+            f'<div class="metric"><dt>Puntos en Tenerife</dt><dd>{_int(tenerife["total"])}</dd></div>'
+            f'<div class="metric"><dt>Carga rápida (≥43 kW) en Tenerife</dt><dd>{_int(tenerife["fast"])}</dd></div>'
+            f'<div class="metric"><dt>Total en Canarias</dt><dd>{_int(canarias_total)}</dd></div>'
+            "</dl>"
+            f"<p class=\"muted\">Cifras del catálogo cargado del {data_date} "
+            f"({_int(canarias_free)} puntos gratuitos reportados y {_int(canarias_fast)} rápidos ≥43 kW en el archipiélago). "
+            "La disponibilidad en directo debe comprobarse en el mapa o en la app del operador.</p>"
+        )
+    else:
+        tenerife_summary = (
+            f'<div class="notice">En este entorno está cargado el conjunto de muestra ({_int(index.total_spanish_stations)} registros del {data_date}). '
+            'En producción, Volta Go integra Canarias mediante <strong>Canarias te recarga</strong>, el registro nacional <strong>DGT NAP</strong>, '
+            '<strong>MapaREVE</strong>, listas públicas (Lidl, Feníe) y OpenStreetMap. Consulta el estado real cargado en '
+            '<a href="/coverage/">Cobertura y fuentes</a>.</div>'
+        )
+
+    tenerife_city_links = ""
+    if tenerife["cities"]:
+        chips = "".join(
+            f'<a class="chip" href="/cargadores/{ckey}">{_e(cname)} ({count})</a>'
+            for ckey, cname, count in tenerife["cities"][:12]
+        )
+        tenerife_city_links = (
+            "<h3>Municipios de Tenerife con página propia</h3>"
+            f'<div class="chips">{chips}</div>'
+        )
+
+    other_islands = [
+        index.canary_islands[key]
+        for key, _name, _bbox in CANARY_ISLANDS
+        if key != "tenerife" and index.canary_islands[key]["total"] > 0
+    ]
+    islands_table_html = ""
+    if other_islands:
+        rows = []
+        for isl in other_islands:
+            city_html = ", ".join(
+                f'<a href="/cargadores/{ckey}">{_e(cname)}</a>'
+                for ckey, cname, _cnt in isl["cities"][:4]
+            ) or "Ver en el mapa"
+            price_str = (
+                f"{_eur_kwh(isl['prices']['min_eur'])} – {_eur_kwh(isl['prices']['max_eur'])}"
+                if isl["prices"]["count"] > 0 else "Según operador"
+            )
+            rows.append(
+                f"<tr><th scope=\"row\">{_e(isl['name'])}</th>"
+                f"<td class=\"num\">{_int(isl['total'])}</td>"
+                f"<td class=\"num\">{_int(isl['fast'])}</td>"
+                f"<td class=\"num\">{_int(isl['free'])}</td>"
+                f"<td class=\"num\">{price_str}</td>"
+                f"<td>{city_html}</td></tr>"
+            )
+        islands_table_html = (
+            "<h2>Cobertura documentada en el resto de Canarias</h2>"
+            '<div class="table-wrap" role="region" aria-label="Cobertura por isla en Canarias" tabindex="0">'
+            "<table><thead><tr><th scope=\"col\">Isla</th><th scope=\"col\" class=\"num\">Puntos</th>"
+            "<th scope=\"col\" class=\"num\">≥43 kW</th><th scope=\"col\" class=\"num\">Gratis</th>"
+            "<th scope=\"col\" class=\"num\">Rango publicado</th><th scope=\"col\">Municipios</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table></div>"
+        )
+    else:
+        islands_table_html = (
+            "<h2>Resto del archipiélago canario</h2>"
+            "<p>La cobertura documentada de Volta Go cubre todo el territorio español, incluidas "
+            "<strong>Gran Canaria, Lanzarote, Fuerteventura, La Palma, La Gomera y El Hierro</strong>, "
+            "a través del mapa público <strong>Canarias te recarga</strong>, el registro nacional <strong>DGT NAP</strong>, "
+            "<strong>MapaREVE</strong> y fuentes abiertas como OpenStreetMap y OpenChargeMap.</p>"
+        )
+
+    body = (
+        _nav("/casos-de-uso/")
+        + "<h1>Guías y casos de uso para cargar tu coche eléctrico</h1>"
+        + "<p>Cómo planificar recargas reales usando la cobertura y las fuentes públicas que Volta Go documenta, "
+        + "empezando por <strong>Tenerife y las Islas Canarias</strong> y siguiendo por uso urbano y viajes en España.</p>"
+        + "<h2>Tenerife y Canarias: rutas clave y qué revisar antes de salir</h2>"
+        + tenerife_summary
+        + '<div class="card"><h3>1. Eje Norte–Sur de Tenerife (TF-5 y TF-1: Santa Cruz / La Laguna ↔ Costa Adeje / Arona)</h3>'
+        + "<p>La mayor concentración de cargadores documentados en Tenerife se reparte entre el área metropolitana "
+        + "(Santa Cruz de Tenerife y San Cristóbal de La Laguna), el corredor norte (Puerto de la Cruz y La Orotava) "
+        + "y el sur turístico y entorno del aeropuerto (Granadilla de Abona, Adeje y Arona).</p>"
+        + '<ul class="bullets">'
+        + "<li><strong>Conector y potencia:</strong> muchos puntos urbanos y hoteleros son de corriente alterna (Type 2 de 7,4 a 22 kW); para paradas breves en ruta, filtra por carga rápida (CCS2 ≥43 kW).</li>"
+        + "<li><strong>Aparcamiento aparte:</strong> en centros comerciales, hoteles y parkings públicos la energía puede anunciarse barata o gratuita mientras el parking es de pago o exclusivo para clientes.</li>"
+        + "<li><strong>Subidas al interior y al Teide:</strong> el desnivel aumenta mucho el consumo en subida (aunque recuperes energía al bajar). Sal con margen suficiente y ten localizado un punto alternativo antes de iniciar el ascenso.</li>"
+        + "</ul>"
+        + tenerife_city_links
+        + "</div>"
+        + '<div class="card"><h3>2. Qué fuentes documentan Canarias en Volta Go</h3>'
+        + '<ul class="bullets">'
+        + "<li><strong>Canarias te recarga:</strong> mapa público autonómico cuyas fichas de estación se enriquecen en Volta Go con conectores, potencia, horarios, avisos de acceso y tarifa publicada cuando consta.</li>"
+        + "<li><strong>DGT National Access Point (NAP) y MapaREVE:</strong> registro nacional de puntos de recarga y tarifas/estado OCPI públicos en todo el ámbito español.</li>"
+        + "<li><strong>Listas públicas y corroboración abierta:</strong> tiendas con recarga gratuita publicada (como Lidl donde aplica), Feníe Energía, OpenStreetMap y OpenChargeMap.</li>"
+        + "</ul>"
+        + '<p class="muted">Volta Go nunca inventa tarifas ni convierte un cargador con condiciones de acceso o tarifa por horas en gratuito.</p></div>'
+        + islands_table_html
+        + "<h2>Otros casos de uso en España</h2>"
+        + '<div class="card"><h3>Recarga urbana y compras diarias (gratis o bajo coste)</h3>'
+        + "<p>Si puedes cargar mientras haces la compra o aparcas en ciudad, filtra en Volta Go por puntos gratuitos o fija un tope máximo en €/kWh. "
+        + "El catálogo incluye redes municipales y autonómicas abiertas como <strong>València OpenData</strong>, <strong>Barcelona Endolla</strong>, "
+        + "<strong>Madrid</strong>, <strong>Zaragoza</strong>, <strong>ICAEN Cataluña</strong>, <strong>Navarra IDENA</strong> y <strong>Castilla y León</strong>, "
+        + "además de listas públicas de supermercados como Lidl.</p>"
+        + '<p>Antes de desplazarte, revisa en la ficha si el punto tiene límite de tiempo, requisito de cliente o tarifa de parking independiente, y calcula el coste en la '
+        + '<a href="/calculadora-coste-recarga/">calculadora de coste de recarga</a>.</p></div>'
+        + '<div class="card"><h3>Viajes por carretera: corroborar antes de llegar</h3>'
+        + "<p>Para trayectos largos conviene priorizar estaciones corroboradas por dos o más fuentes independientes y confirmar el estado en tiempo real en la app del operador antes de desviarte. "
+        + 'Si quieres saber cuándo conviene complementar Volta Go con una app de pago o comunidad, revisa nuestra <a href="/comparar/electromaps/">comparativa con Electromaps y PlugShare</a>.</p></div>'
+        + '<p><a class="cta" href="/">Explorar el mapa de Volta Go</a>'
+        + '<a class="cta secondary" href="/cargadores">Ver todas las ciudades</a>'
+        + '<a class="cta secondary" href="/coverage/">Estado de fuentes y cobertura</a></p>'
+    )
+    return _page(
+        "Casos de uso de recarga eléctrica: Tenerife, Canarias y España | Volta Go",
+        "Guías prácticas para cargar tu coche eléctrico en Tenerife, Islas Canarias y España usando las fuentes públicas y cobertura documentada de Volta Go.",
+        "/casos-de-uso/",
+        body,
+    )
+
+
 def render_sitemap(index: SiteIndex) -> str:
     lastmod = _date(index.generated_at) if index.generated_at else None
-    urls = [SITE_URL + "/", SITE_URL + "/cargadores"]
+    urls = [
+        SITE_URL + "/",
+        SITE_URL + "/cargadores",
+        *(SITE_URL + path for path in STATIC_SITEMAP_PATHS),
+        *(SITE_URL + path for path in GUIDE_PATHS),
+    ]
     urls += [f"{SITE_URL}/cargadores/{key}" for key in sorted(index.cities)]
     urls += [f"{SITE_URL}/cargador/{compact['slug']}" for compact in sorted(index.stations.values(), key=lambda c: c["slug"])]
     tag = f"<lastmod>{lastmod}</lastmod>" if lastmod else ""
@@ -306,6 +989,12 @@ def route(index: SiteIndex, path: str) -> Tuple[int, str, str, Dict[str, str]]:
         return 200, "application/xml; charset=utf-8", render_sitemap(index), {}
     if path == "/cargadores":
         return 200, html_type, render_index(index), {}
+    if path == "/calculadora-coste-recarga":
+        return 200, html_type, render_calculator(index), {}
+    if path == "/comparar/electromaps":
+        return 200, html_type, render_compare_electromaps(index), {}
+    if path == "/casos-de-uso":
+        return 200, html_type, render_use_cases(index), {}
     match = re.fullmatch(r"/cargadores/([a-z0-9-]+)", path)
     if match:
         page = render_city(index, match.group(1))

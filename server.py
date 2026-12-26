@@ -6459,7 +6459,7 @@ class Handler(BaseHTTPRequestHandler):
     def _route_head(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if path == "/sitemap.xml" or path == "/cargadores" or path.startswith(("/cargadores/", "/cargador/")):
+        if seo_pages.handles_path(path):
             return self.send_crawlable_page(path)
         if path == "/":
             path = "/index.html"
@@ -6618,7 +6618,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, source_health_summary())
         if path == "/api/source-strategy":
             return self.send_json(200, requested_source_strategy())
-        if path == "/sitemap.xml" or path == "/cargadores" or path.startswith(("/cargadores/", "/cargador/")):
+        if seo_pages.handles_path(path):
             return self.send_crawlable_page(path)
         if path == "/api/location-sources":
             if not self._enforce_rate_limit("chargers", RATE_LIMIT_RPM):
