@@ -15,6 +15,8 @@ import os
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from decimal import Decimal, ROUND_HALF_UP
+import statistics
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 try:
@@ -26,12 +28,14 @@ SITE_URL = os.environ.get("VOLTA_PUBLIC_URL", "https://voltago.app").rstrip("/")
 CITY_MIN_STATIONS = 5
 CITY_LIST_LIMIT = 400
 FAST_POWER_MIN_KW = 43.0
+# Transparent upper plausibility cap for Spanish public €/kWh tariffs (matches app max_price=5.0).
+MAX_PLAUSIBLE_EUR_PER_KWH = 5.0
 # City labels that are not a place (placeholders, regions, address fragments).
 NOT_A_CITY = {"", "spain", "españa", "espana", "valencia province", "s/n", "sn", "?", "-"}
 # Static public pages already served with canonical trailing slashes.
 STATIC_SITEMAP_PATHS = ("/changelog/", "/coverage/")
-# Spanish informational pages rendered by this module (canonical trailing slash).
-GUIDE_PATHS = ("/comparar/electromaps/", "/casos-de-uso/")
+# Spanish informational and tool pages rendered by this module (canonical trailing slash).
+GUIDE_PATHS = ("/calculadora-coste-recarga/", "/comparar/electromaps/", "/casos-de-uso/")
 GUIDE_NORMALIZED = frozenset(path.rstrip("/") for path in GUIDE_PATHS)
 # Non-overlapping bounding boxes (south, west, north, east) for Canary Islands guides.
 CANARY_ISLANDS: Tuple[Tuple[str, str, Tuple[float, float, float, float]], ...] = (
@@ -48,6 +52,15 @@ CANARY_ISLAND_SLUGS = frozenset({
     "la-palma", "la-gomera", "el-hierro", "canarias", "islas-canarias",
 })
 _TRUNCATED_CITY_RE = re.compile(r"(?:^|\s)(?:de|del|de\s+la|de\s+los|de\s+las)$", re.I)
+_CONDITIONAL_SUMMARY_RE = re.compile(
+    r"\b(?:subscription|membership|subscriber|suscripci[oó]n|abonado|night[- ]only|00:00|only to)\b",
+    re.I,
+)
+_DC_CONNECTOR_RE = re.compile(r"\b(?:ccs1?|ccs2?|chademo|nacs|j3400|gb/t\s*dc|dc|supercharger)\b", re.I)
+_AC_CONNECTOR_RE = re.compile(
+    r"\b(?:type\s*[12]|j1772|schuko|wall\s*outlet|mennekes|cee|gb/t\s*ac|ac)\b",
+    re.I,
+)
 
 
 def handles_path(path: str) -> bool:
@@ -132,8 +145,187 @@ def _is_truncated_city(label: str) -> bool:
     return bool(_TRUNCATED_CITY_RE.search(label.strip()))
 
 
+def _value_token_pattern(value: float) -> str:
+    """Regex matching a numeric value written with dot or comma decimal separators (e.g. 14.4 / 14,4)."""
+    trimmed = f"{value:.4f}".rstrip("0").rstrip(".")
+    if "." in trimmed:
+        whole, frac = trimmed.split(".", 1)
+        return rf"(?<![0-9]){re.escape(whole)}[,.]{re.escape(frac)}0*(?![0-9])"
+    return rf"(?<![0-9]){re.escape(trimmed)}(?:[,.]0+)?(?![0-9])"
+
+
+def _looks_like_power_rating_price(record: Dict[str, Any], value: float) -> bool:
+    """Detect already-ingested prices that actually came from a power note (e.g. '14,4kw', '3,7kW')."""
+    texts: List[str] = []
+    for text in (record.get("free_condition"), (record.get("charge_claim") or {}).get("summary")):
+        if isinstance(text, str) and text.strip():
+            texts.append(text)
+    raw = record.get("raw")
+    if isinstance(raw, dict):
+        tags = raw.get("tags")
+        if isinstance(tags, dict):
+            for key in ("charge", "fee:conditional", "payment:app", "description", "note"):
+                val = tags.get(key)
+                if isinstance(val, str) and val.strip():
+                    texts.append(val)
+    for src in record.get("sources") or []:
+        if isinstance(src, dict) and isinstance(src.get("evidence"), str) and src["evidence"].strip():
+            texts.append(src["evidence"])
+    if not texts:
+        return False
+    combined = " ".join(texts)
+    num_pat = _value_token_pattern(value)
+    # If the text carries an explicit €/kWh or /kWh tariff for this number, treat it as a real tariff.
+    if re.search(rf"(?:(?:€|eur)\s*{num_pat}\s*/?\s*kwh\b|{num_pat}\s*(?:(?:€|eur)\s*/?\s*kwh\b|/\s*kwh\b))", combined, re.I):
+        return False
+    # Bare power rating (e.g. "14,4kw", "3,7 kW", "22 kWp") without currency-per-unit prefix.
+    return bool(re.search(rf"(?<![€/\w]){num_pat}\s*kwp?\b(?!h)", combined, re.I))
+
+
+def _station_price_bounds(record: Dict[str, Any]) -> Tuple[Optional[float], Optional[float], bool]:
+    """Return (min_eur_kwh, max_eur_kwh, excluded_as_outlier) across all emitted per-kWh tariff fields."""
+    if record.get("is_free"):
+        return None, None, False
+    candidates: List[float] = []
+    for key in ("price_min", "price_max"):
+        val = _finite_positive(record.get(key))
+        if val is not None:
+            candidates.append(val)
+    claim = record.get("charge_claim")
+    if isinstance(claim, dict):
+        for key in ("price_min", "price_max"):
+            val = _finite_positive(claim.get(key))
+            if val is not None:
+                candidates.append(val)
+    for entry in record.get("pricing") or []:
+        if not isinstance(entry, dict):
+            continue
+        currency = str(entry.get("currency") or "EUR").upper()
+        unit = str(entry.get("unit") or "kwh").strip().lower()
+        if currency != "EUR" or (unit and unit != "kwh"):
+            continue
+        for key in ("price", "price_kwh", "eur_per_kwh"):
+            val = _finite_positive(entry.get(key))
+            if val is not None:
+                candidates.append(val)
+    tariff_details = record.get("tariff_details")
+    if isinstance(tariff_details, dict):
+        val = _finite_positive(tariff_details.get("energy_eur_per_kwh"))
+        if val is not None:
+            candidates.append(val)
+        for comp in tariff_details.get("components") or []:
+            if not isinstance(comp, dict) or str(comp.get("type") or "").upper() != "ENERGY":
+                continue
+            unit = str(comp.get("unit") or "kwh").strip().lower()
+            if unit and unit != "kwh":
+                continue
+            val = _finite_positive(comp.get("price"))
+            if val is not None:
+                candidates.append(val)
+    raw = record.get("raw")
+    if isinstance(raw, dict):
+        for raw_price in raw.get("energy_prices") or []:
+            val = _finite_positive(raw_price)
+            if val is not None:
+                candidates.append(val)
+    for conn in record.get("connectors") or []:
+        if not isinstance(conn, dict):
+            continue
+        for key in ("price_kwh", "energy_price"):
+            val = _finite_positive(conn.get(key))
+            if val is not None:
+                candidates.append(val)
+        conn_raw = conn.get("raw")
+        if isinstance(conn_raw, dict):
+            for raw_price in conn_raw.get("energy_prices") or []:
+                val = _finite_positive(raw_price)
+                if val is not None:
+                    candidates.append(val)
+    if not candidates:
+        return None, None, False
+    valid = [
+        val for val in candidates
+        if val <= MAX_PLAUSIBLE_EUR_PER_KWH and not _looks_like_power_rating_price(record, val)
+    ]
+    if not valid:
+        return None, None, True
+    return min(valid), max(valid), False
+
+
+def _tariff_caveat(record: Dict[str, Any], source_name: str) -> Optional[str]:
+    """Identify tariffs that skew a general public median (conditional subscriber or ingest-capped)."""
+    low_src = source_name.casefold()
+    claim = record.get("charge_claim") or {}
+    summary = str(claim.get("summary") or record.get("free_condition") or "")
+    if "conditional" in low_src or _CONDITIONAL_SUMMARY_RE.search(summary):
+        return "conditional"
+    if "electromaps" in low_src:
+        return "capped"
+    return None
+
+
+def _charging_current(record: Dict[str, Any], power_kw: Optional[float]) -> Optional[str]:
+    """Classify a station's charging current using connector types first, falling back to power only when unknown."""
+    tokens: List[str] = []
+    for label in record.get("connector_labels") or []:
+        if isinstance(label, str) and label.strip():
+            tokens.append(label.strip())
+    for conn in record.get("connectors") or []:
+        if not isinstance(conn, dict):
+            continue
+        for key in ("type", "label", "current", "power_type"):
+            val = conn.get(key)
+            if isinstance(val, str) and val.strip():
+                tokens.append(val.strip())
+    has_dc = any(_DC_CONNECTOR_RE.search(tok) for tok in tokens)
+    has_ac = any(_AC_CONNECTOR_RE.search(tok) and not _DC_CONNECTOR_RE.search(tok) for tok in tokens)
+    if has_dc and not has_ac:
+        return "dc"
+    if has_ac and not has_dc:
+        return "ac"
+    if has_dc and has_ac:
+        return "both"
+    if power_kw is not None:
+        return "dc" if power_kw >= FAST_POWER_MIN_KW else "ac"
+    return None
+
+
+def _price_source(record: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    """Return (tariff_source_name, fetch_date_or_None) without inheriting dates from other merged sources."""
+    claim = record.get("charge_claim") or {}
+    source = str(claim.get("source") or record.get("source") or "Fuente pública").strip() or "Fuente pública"
+    sources = [entry for entry in (record.get("sources") or []) if isinstance(entry, dict)]
+    matched_entries = [entry for entry in sources if entry.get("name") == source]
+    fetched = next((entry.get("source_fetched_at") for entry in matched_entries if entry.get("source_fetched_at")), None)
+    if not fetched:
+        fetched = claim.get("fetched_at") or claim.get("checked_at")
+    if not fetched:
+        # Only fall back to top-level source_fetched_at on single-source records belonging to this
+        # exact tariff source; merged records must not inherit a geometry-only source's fetch date.
+        other_sources = [entry for entry in sources if entry.get("name") and entry.get("name") != source]
+        if not other_sources and (not record.get("source") or record.get("source") == source):
+            fetched = record.get("source_fetched_at")
+    return source, (_date(fetched) if fetched else None)
+
+
+def _summarize_prices(min_values: List[float], max_values: Optional[List[float]] = None) -> Dict[str, Any]:
+    if not min_values:
+        return {"count": 0, "min_eur": None, "p25_eur": None, "median_eur": None, "p75_eur": None, "max_eur": None}
+    ordered = sorted(min_values)
+    highs = max_values if max_values else min_values
+    n = len(ordered)
+    return {
+        "count": n,
+        "min_eur": round(ordered[0], 4),
+        "p25_eur": round(ordered[n // 4], 4),
+        "median_eur": round(float(statistics.median(ordered)), 4),
+        "p75_eur": round(ordered[(3 * (n - 1)) // 4], 4),
+        "max_eur": round(max(highs), 4),
+    }
+
+
 class SiteIndex:
-    """Cities, station pages, and regional summaries for one data version."""
+    """Cities, station pages, and price/regional summaries for one data version."""
 
     def __init__(
         self,
@@ -150,9 +342,32 @@ class SiteIndex:
         self.stations: Dict[str, Dict[str, Any]] = {}
         kept: Dict[str, Dict[str, Any]] = {}
 
+        total_spanish = 0
+        free_count = 0
+        paid_mins: List[float] = []
+        paid_maxs: List[float] = []
+        uncond_mins: List[float] = []
+        uncond_maxs: List[float] = []
+        ac_mins: List[float] = []
+        ac_maxs: List[float] = []
+        uncond_ac_mins: List[float] = []
+        uncond_ac_maxs: List[float] = []
+        fast_mins: List[float] = []
+        fast_maxs: List[float] = []
+        uncond_fast_mins: List[float] = []
+        uncond_fast_maxs: List[float] = []
+        conditional_count = 0
+        capped_count = 0
+        excluded_outlier_count = 0
+        by_source_mins: Dict[str, List[float]] = defaultdict(list)
+        by_source_maxs: Dict[str, List[float]] = defaultdict(list)
+        by_source_latest: Dict[str, str] = {}
+        by_source_caveat: Dict[str, str] = {}
+        free_sources: Counter = Counter()
+
         island_acc: Dict[str, Dict[str, Any]] = {
             key: {"key": key, "name": name, "total": 0, "free": 0, "fast": 0,
-                  "sources": Counter(), "city_keys": Counter()}
+                  "price_mins": [], "price_maxs": [], "sources": Counter(), "city_keys": Counter()}
             for key, name, _bbox in CANARY_ISLANDS
         }
 
@@ -162,6 +377,7 @@ class SiteIndex:
                 continue
             if not in_spain(record):
                 continue
+            total_spanish += 1
             compact = {key: record.get(key) for key in COMPACT_FIELDS}
             compact["families"] = count_families(record)
             compact["price_text"] = price_text(record)
@@ -177,15 +393,59 @@ class SiteIndex:
                 if lookup is None:
                     kept[str(record.get("id"))] = record
 
+            is_free = bool(record.get("is_free"))
+            price_lo, price_hi, rejected_outlier = _station_price_bounds(record)
+            if rejected_outlier:
+                excluded_outlier_count += 1
+            power = _finite_positive(record.get("max_power_kw"))
+            current = _charging_current(record, power)
+            caveat: Optional[str] = None
+            if is_free:
+                free_count += 1
+                src_name, _src_date = _price_source(record)
+                free_sources[src_name] += 1
+            elif price_lo is not None and price_hi is not None:
+                src_name, src_date = _price_source(record)
+                caveat = _tariff_caveat(record, src_name)
+                if caveat == "conditional":
+                    conditional_count += 1
+                elif caveat == "capped":
+                    capped_count += 1
+                paid_mins.append(price_lo)
+                paid_maxs.append(price_hi)
+                if caveat is None:
+                    uncond_mins.append(price_lo)
+                    uncond_maxs.append(price_hi)
+                if current == "dc" or (current == "both" and power is not None and power >= FAST_POWER_MIN_KW):
+                    fast_mins.append(price_lo)
+                    fast_maxs.append(price_hi)
+                    if caveat is None:
+                        uncond_fast_mins.append(price_lo)
+                        uncond_fast_maxs.append(price_hi)
+                elif current == "ac":
+                    ac_mins.append(price_lo)
+                    ac_maxs.append(price_hi)
+                    if caveat is None:
+                        uncond_ac_mins.append(price_lo)
+                        uncond_ac_maxs.append(price_hi)
+                by_source_mins[src_name].append(price_lo)
+                by_source_maxs[src_name].append(price_hi)
+                if caveat and src_name not in by_source_caveat:
+                    by_source_caveat[src_name] = caveat
+                if src_date and src_date > by_source_latest.get(src_name, ""):
+                    by_source_latest[src_name] = src_date
+
             island_key = _island_for(float(lat), float(lon))
             if island_key is not None:
                 slot = island_acc[island_key]
                 slot["total"] += 1
-                if bool(record.get("is_free")):
+                if is_free:
                     slot["free"] += 1
-                power = _finite_positive(record.get("max_power_kw"))
                 if power is not None and power >= FAST_POWER_MIN_KW:
                     slot["fast"] += 1
+                if price_lo is not None and price_hi is not None and caveat is None:
+                    slot["price_mins"].append(price_lo)
+                    slot["price_maxs"].append(price_hi)
                 for src in source_families(record):
                     slot["sources"][src] += 1
                 if city_key:
@@ -194,6 +454,8 @@ class SiteIndex:
         self.cities = {key: rows for key, rows in by_city.items() if len(rows) >= CITY_MIN_STATIONS}
         self.city_names = {key: spellings[key].most_common(1)[0][0] for key in self.cities}
         self._lookup = lookup or kept.get
+        self.total_spanish_stations = total_spanish
+        self.free_stations = free_count
 
         # Assign each Canary city page only to the island containing the majority of its stations,
         # preventing province-name leakage (e.g. "Santa Cruz de Tenerife" on La Palma).
@@ -208,6 +470,35 @@ class SiteIndex:
                 city_primary_island[ckey] = top_island if top_count * 2 >= len(crows) else None
             else:
                 city_primary_island[ckey] = None
+
+        source_rows = []
+        for src_name, vals in sorted(by_source_mins.items(), key=lambda item: (-len(item[1]), item[0].casefold())):
+            summary = _summarize_prices(vals, by_source_maxs[src_name])
+            source_rows.append({
+                "source": src_name,
+                "count": summary["count"],
+                "min_eur": summary["min_eur"],
+                "median_eur": summary["median_eur"],
+                "max_eur": summary["max_eur"],
+                "latest_fetched": by_source_latest.get(src_name),
+                "caveat": by_source_caveat.get(src_name),
+            })
+
+        self.price_stats: Dict[str, Any] = {
+            "total_spanish": total_spanish,
+            "free_count": free_count,
+            "conditional_count": conditional_count,
+            "capped_count": capped_count,
+            "excluded_outlier_count": excluded_outlier_count,
+            "paid": _summarize_prices(paid_mins, paid_maxs),
+            "unconditional": _summarize_prices(uncond_mins, uncond_maxs),
+            "ac": _summarize_prices(ac_mins, ac_maxs),
+            "unconditional_ac": _summarize_prices(uncond_ac_mins, uncond_ac_maxs),
+            "fast": _summarize_prices(fast_mins, fast_maxs),
+            "unconditional_fast": _summarize_prices(uncond_fast_mins, uncond_fast_maxs),
+            "by_source": source_rows,
+            "free_sources": free_sources.most_common(6),
+        }
 
         self.canary_islands: Dict[str, Dict[str, Any]] = {}
         for key, _name, _bbox in CANARY_ISLANDS:
@@ -228,6 +519,7 @@ class SiteIndex:
                 "total": slot["total"],
                 "free": slot["free"],
                 "fast": slot["fast"],
+                "prices": _summarize_prices(slot["price_mins"], slot["price_maxs"]),
                 "top_sources": slot["sources"].most_common(6),
                 "cities": linked_cities,
             }
@@ -250,12 +542,8 @@ def _date(value: Optional[str]) -> str:
 
 
 def price_text(record: Dict[str, Any]) -> str:
-    claim = record.get("charge_claim") or {}
-    source = claim.get("source") or record.get("source") or "la fuente"
-    # A price is only as current as the fetch that carried it; say when that was.
-    fetched = next((entry.get("source_fetched_at") for entry in record.get("sources") or []
-                    if entry.get("name") == source and entry.get("source_fetched_at")), None) or record.get("source_fetched_at")
-    dated = f" (dato del {_date(fetched)})" if fetched else ""
+    source, fetched_date = _price_source(record)
+    dated = f" (dato del {fetched_date})" if fetched_date else ""
     if record.get("is_free"):
         return f"Gratis según {source}{dated}. Comprueba las condiciones antes de ir."
     if record.get("price_min") is not None:
@@ -304,6 +592,18 @@ ul.bullets li+li{margin-top:.4em}
 .metric{background:#fff;border:1px solid rgba(14,21,18,.1);border-radius:12px;padding:12px 14px}
 .metric dt{font-size:.82rem;color:#5a6560;margin:0}
 .metric dd{font-size:1.35rem;font-weight:700;font-variant-numeric:tabular-nums;margin:4px 0 0}
+.form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0}
+.field{display:flex;flex-direction:column;gap:6px}
+.field label{font-size:.9rem;font-weight:600}
+.field input{min-height:44px;padding:8px 12px;border:1px solid rgba(14,21,18,.24);border-radius:10px;background:#fff;color:#0e1512;font:inherit;font-variant-numeric:tabular-nums;width:100%}
+.presets{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 6px}
+.preset-btn{min-height:40px;padding:6px 12px;border-radius:999px;border:1px solid rgba(14,21,18,.2);background:#f5f6f4;color:#0e1512;font:inherit;font-size:.88rem;cursor:pointer}
+.preset-btn[aria-pressed="true"]{background:#0d6b37;border-color:#0d6b37;color:#fff;font-weight:600}
+.result-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px}
+.result-box{background:#f5f6f4;border:1px solid rgba(14,21,18,.1);border-radius:10px;padding:12px 14px}
+.result-label{font-size:.82rem;color:#5a6560}
+.result-value{font-size:1.45rem;font-weight:700;font-variant-numeric:tabular-nums;margin-top:2px}
+.error-msg{color:#a42622;font-size:.92rem;font-weight:600;margin:8px 0 0}
 .table-wrap{overflow-x:auto;border:1px solid rgba(14,21,18,.1);border-radius:12px;background:#fff;margin:12px 0}
 table{border-collapse:collapse;width:100%;text-align:left;font-size:.94rem}
 th,td{padding:11px 13px;border-bottom:1px solid rgba(14,21,18,.1);vertical-align:top}
@@ -315,22 +615,47 @@ tbody tr:last-child>*{border-bottom:0}
 details{margin:6px 0}
 footer{margin-top:36px;padding-top:16px;border-top:1px solid rgba(14,21,18,.1);font-size:.9rem}
 @media (max-width:640px){
-  .metrics{grid-template-columns:1fr}
+  .metrics,.form-grid,.result-grid{grid-template-columns:1fr}
   .topnav .brand{flex-basis:100%;margin-right:0}
 }
 @media (prefers-color-scheme:dark){
   body{background:#0b0f0d;color:#edf1ee}
   a{color:#5fd393}
   a:focus-visible,button:focus-visible,input:focus-visible,summary:focus-visible{outline-color:#edf1ee}
-  .muted,.metric dt{color:#9aa59f}
+  .muted,.metric dt,.result-label{color:#9aa59f}
   .topnav,footer{border-color:rgba(237,241,238,.12)}
   .card,ul.list li,.metric,.table-wrap,.chip,.cta.secondary{background:#141a17;border-color:rgba(237,241,238,.14);color:#edf1ee}
   .notice{border-color:#5fd393;background:rgba(95,211,147,.08)}
+  .field input,.preset-btn,.result-box{background:#0b0f0d;border-color:rgba(237,241,238,.2);color:#edf1ee}
+  .preset-btn[aria-pressed="true"]{background:#5fd393;border-color:#5fd393;color:#0b0f0d}
+  .error-msg{color:#ff9b96}
   thead th{background:rgba(237,241,238,.06)}
   th,td{border-color:rgba(237,241,238,.12)}
   .cta{background:#edf1ee;color:#0b0f0d}
 }
 """
+
+
+def _format_price_input(value: float) -> str:
+    """Format a €/kWh tariff preserving sub-cent precision while keeping at least 2 decimals."""
+    raw = f"{value:.4f}"
+    whole, frac = raw.split(".")
+    frac = frac.rstrip("0")
+    if len(frac) < 2:
+        frac = frac.ljust(2, "0")
+    return f"{whole}.{frac}"
+
+
+def _round_cents_half_up(value: float) -> Decimal:
+    return Decimal(f"{value:.10f}").quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _eur(value: Optional[float]) -> str:
+    return "—" if value is None else f"{_round_cents_half_up(value):.2f}".replace(".", ",") + " €"
+
+
+def _eur_kwh(value: Optional[float]) -> str:
+    return "—" if value is None else _format_price_input(value).replace(".", ",") + " €/kWh"
 
 
 def _int(value: int) -> str:
@@ -340,6 +665,7 @@ def _int(value: int) -> str:
 def _nav(current: str) -> str:
     links = (
         ("/cargadores", "Ciudades"),
+        ("/calculadora-coste-recarga/", "Calculadora"),
         ("/comparar/electromaps/", "Comparativa"),
         ("/casos-de-uso/", "Casos de uso"),
         ("/coverage/", "Cobertura"),
@@ -367,6 +693,7 @@ def _page(title: str, description: str, path: str, body: str, json_ld: Optional[
         '<footer class="muted">Volta Go reúne fuentes públicas de puntos de recarga en España. '
         "La disponibilidad en directo y los precios se comprueban en la app y en el punto de recarga. "
         '<a href="/cargadores">Todas las ciudades</a> · '
+        '<a href="/calculadora-coste-recarga/">Calculadora de coste</a> · '
         '<a href="/comparar/electromaps/">Comparativa</a> · '
         '<a href="/casos-de-uso/">Casos de uso</a> · '
         '<a href="/coverage/">Cobertura y fuentes</a> · '
@@ -460,6 +787,275 @@ def render_station(index: SiteIndex, digest: str) -> Optional[str]:
                  f"/cargador/{slug}", body, json_ld)
 
 
+def render_calculator(index: SiteIndex) -> str:
+    stats = index.price_stats
+    paid = stats["paid"]
+    ref = stats["unconditional"]
+    ac = stats["unconditional_ac"]
+    fast = stats["unconditional_fast"]
+    free_count = stats["free_count"]
+    excluded_non_ref = stats["conditional_count"] + stats["capped_count"]
+    excluded_outliers = stats["excluded_outlier_count"]
+    data_date = _date(index.generated_at)
+
+    # Every paid preset tariff comes exclusively from unconditional, uncapped, valid stations in
+    # the loaded dataset. Conditional subscriber tariffs and <=0.25 €/kWh-capped Electromaps rows
+    # never become a default or reference tariff.
+    presets: List[Tuple[str, float, str]] = []
+    if ref["count"] > 0 and ref["median_eur"] is not None:
+        presets.append((
+            f"Referencia del catálogo ({_eur_kwh(ref['median_eur'])})",
+            ref["median_eur"],
+            f"Mediana de entrada de {_int(ref['count'])} estaciones de referencia del catálogo del {data_date} "
+            "(excluyendo tarifas condicionales por suscripción, registros de Electromaps limitados a ≤0,25 €/kWh "
+            "y valores atípicos; no es la mediana global del mercado en España).",
+        ))
+        if ac["count"] > 0 and ac["median_eur"] is not None:
+            presets.append((
+                f"Corriente alterna AC ({_eur_kwh(ac['median_eur'])})",
+                ac["median_eur"],
+                f"Mediana de {_int(ac['count'])} estaciones de referencia con conectores de corriente alterna (AC) en el catálogo del {data_date}.",
+            ))
+        if fast["count"] > 0 and fast["median_eur"] is not None:
+            presets.append((
+                f"Corriente continua DC / rápida ({_eur_kwh(fast['median_eur'])})",
+                fast["median_eur"],
+                f"Mediana de {_int(fast['count'])} estaciones de referencia con conectores DC o carga rápida ≥43 kW en el catálogo del {data_date}.",
+            ))
+        if ref["count"] > 1 and ref["min_eur"] is not None and ref["min_eur"] != ref["median_eur"]:
+            presets.append((
+                f"Mínima de referencia ({_eur_kwh(ref['min_eur'])})",
+                ref["min_eur"],
+                f"Tarifa numérica más baja entre las {_int(ref['count'])} estaciones de referencia del catálogo del {data_date}.",
+            ))
+    if free_count > 0:
+        presets.append((
+            "Gratis (0,00 €/kWh)",
+            0.0,
+            f"{_int(free_count)} puntos constan como gratuitos según alguna fuente del catálogo del {data_date}. Comprueba condiciones de acceso o aparcamiento.",
+        ))
+
+    default_kwh = 30.0
+    default_consumption = 16.0
+    has_unconditional = ref["count"] > 0 and ref["median_eur"] is not None
+    # Multiply exact tariff first; round half-up to cents only when formatting euros for display.
+    default_price: Optional[float] = ref["median_eur"] if has_unconditional else None
+    if has_unconditional:
+        default_basis = presets[0][2]
+    elif paid["count"] > 0:
+        default_basis = (
+            f"El catálogo cargado del {data_date} no contiene actualmente tarifas generales sin condiciones "
+            f"(constan {_int(excluded_non_ref)} estaciones con tarifa condicional por suscripción o limitada a ≤0,25 €/kWh, "
+            "excluidas de la referencia). Introduce manualmente la tarifa €/kWh de tu operador."
+        )
+    else:
+        default_basis = (
+            f"El catálogo cargado del {data_date} no contiene tarifas numéricas por kWh. "
+            "Introduce la tarifa €/kWh que publique el operador de tu estación."
+        )
+
+    initial_cost = _eur(default_kwh * default_price) if default_price is not None else "—"
+    initial_km = f"{round((default_kwh / default_consumption) * 100)} km"
+    initial_per_100 = _eur(default_consumption * default_price) if default_price is not None else "—"
+    price_attr = _format_price_input(default_price) if default_price is not None else ""
+
+    preset_buttons = ""
+    if presets:
+        btns = []
+        for idx, (label, val, basis) in enumerate(presets):
+            pressed = "true" if (has_unconditional and idx == 0) else "false"
+            btns.append(
+                f'<button type="button" class="preset-btn" data-price="{_format_price_input(val)}" '
+                f'data-basis="{_e(basis)}" aria-pressed="{pressed}">{label}</button>'
+            )
+        preset_buttons = (
+            '<div class="presets" role="group" aria-label="Tarifas de referencia del catálogo de Volta Go">'
+            + "".join(btns)
+            + "</div>"
+        )
+
+    range_metric = (
+        f"{_eur_kwh(ref['min_eur'])} – {_eur_kwh(ref['max_eur'])}"
+        if has_unconditional and ref["min_eur"] is not None and ref["max_eur"] is not None
+        else "Sin tarifa general"
+    )
+    metrics_html = (
+        '<dl class="metrics">'
+        f'<div class="metric"><dt>Estaciones de referencia (€/kWh)</dt><dd>{_int(ref["count"])}</dd></div>'
+        f'<div class="metric"><dt>Rango de referencia</dt><dd>{range_metric}</dd></div>'
+        f'<div class="metric"><dt>Puntos gratuitos reportados</dt><dd>{_int(free_count)}</dd></div>'
+        "</dl>"
+    )
+
+    scope_notice = (
+        '<div class="notice"><strong>Qué miden estas cifras:</strong> resumen únicamente las estaciones con tarifa numérica '
+        "general por kWh cargadas en el catálogo de Volta Go, no una media representativa de toda la recarga pública en España. "
+        "Los registros de <strong>Electromaps por encima de 0,25 €/kWh no se ingieren</strong> en este catálogo, y las "
+        "<strong>tarifas condicionales con suscripción</strong> (como la tarifa nocturna de Barcelona Endolla) se excluyen "
+        "de la referencia y se señalan en la tabla de fuentes. Además, se descartan automáticamente valores atípicos superiores a "
+        f"{_eur_kwh(MAX_PLAUSIBLE_EUR_PER_KWH)} y notas que expresan potencia (kW) en lugar de tarifa por kWh. "
+        "Para un cálculo exacto, introduce la tarifa vigente de tu operador.</div>"
+    )
+
+    ref_table_html = ""
+    if has_unconditional and ref["min_eur"] is not None and ref["median_eur"] is not None and ref["max_eur"] is not None:
+        ref_rows = []
+        for kwh in (10, 25, 50):
+            ref_rows.append(
+                f"<tr><th scope=\"row\">{kwh} kWh</th>"
+                f"<td class=\"num\">{_eur(kwh * ref['min_eur'])}</td>"
+                f"<td class=\"num\">{_eur(kwh * ref['median_eur'])}</td>"
+                f"<td class=\"num\">{_eur(kwh * ref['max_eur'])}</td></tr>"
+            )
+        excl_parts = []
+        if excluded_non_ref:
+            excl_parts.append(f"excluidas {_int(excluded_non_ref)} con tarifa condicional o limitada en ingesta")
+        if excluded_outliers:
+            excl_parts.append(f"{_int(excluded_outliers)} descartadas por valor atípico o nota de potencia")
+        excl_note = f" ({'; '.join(excl_parts)})" if excl_parts else ""
+        ref_table_html = (
+            "<h2>Costes orientativos con los datos del catálogo</h2>"
+            f"<p class=\"muted\">Calculados multiplicando kWh por el mínimo ({_eur_kwh(ref['min_eur'])}), "
+            f"la mediana de entrada ({_eur_kwh(ref['median_eur'])}) y el máximo publicado en estación ({_eur_kwh(ref['max_eur'])}) "
+            f"sobre las {_int(ref['count'])} estaciones de referencia en España con tarifa por kWh en el catálogo del {data_date}{excl_note}.</p>"
+            '<div class="table-wrap" role="region" aria-label="Costes orientativos según tarifas de referencia" tabindex="0">'
+            "<table><thead><tr><th scope=\"col\">Energía cargada</th>"
+            f"<th scope=\"col\" class=\"num\">Mínimo ({_eur_kwh(ref['min_eur'])})</th>"
+            f"<th scope=\"col\" class=\"num\">Referencia catálogo ({_eur_kwh(ref['median_eur'])})</th>"
+            f"<th scope=\"col\" class=\"num\">Máximo ({_eur_kwh(ref['max_eur'])})</th></tr></thead>"
+            f"<tbody>{''.join(ref_rows)}</tbody></table></div>"
+        )
+
+    source_table_html = ""
+    if stats["by_source"]:
+        src_rows = []
+        for row in stats["by_source"][:12]:
+            dated = row["latest_fetched"] or "Fecha desconocida"
+            note = ""
+            if row.get("caveat") == "conditional":
+                note = ' <span class="muted">(excluida de la referencia: tarifa condicional / suscripción)</span>'
+            elif row.get("caveat") == "capped":
+                note = ' <span class="muted">(excluida de la referencia: ingesta limitada a ≤0,25 €/kWh)</span>'
+            src_rows.append(
+                f"<tr><th scope=\"row\">{_e(row['source'])}{note}</th>"
+                f"<td class=\"num\">{_int(row['count'])}</td>"
+                f"<td class=\"num\">{_eur_kwh(row['min_eur'])} – {_eur_kwh(row['max_eur'])}</td>"
+                f"<td class=\"num\">{_eur_kwh(row['median_eur'])}</td>"
+                f"<td class=\"num\">{_e(dated)}</td></tr>"
+            )
+        source_table_html = (
+            "<h2>Fuentes que aportan estas tarifas</h2>"
+            "<p class=\"muted\">Solo se incluyen estaciones en España cuya fuente publica una tarifa numérica válida por kWh. "
+            "Los puntos sin precio publicado nunca se estiman ni se cuentan como gratuitos; si una fuente de tarifa no indica fecha de consulta, se muestra como fecha desconocida.</p>"
+            '<div class="table-wrap" role="region" aria-label="Fuentes con tarifas publicadas" tabindex="0">'
+            "<table><thead><tr><th scope=\"col\">Fuente</th><th scope=\"col\" class=\"num\">Estaciones</th>"
+            "<th scope=\"col\" class=\"num\">Rango</th><th scope=\"col\" class=\"num\">Mediana entrada</th>"
+            "<th scope=\"col\" class=\"num\">Fecha fuente</th></tr></thead>"
+            f"<tbody>{''.join(src_rows)}</tbody></table></div>"
+        )
+    else:
+        source_table_html = (
+            "<h2>Origen de los datos</h2>"
+            f"<p class=\"muted\">En el conjunto de datos cargado ({data_date}) no hay estaciones con tarifa numérica válida de pago por kWh. "
+            "Puedes introducir manualmente cualquier tarifa €/kWh o consultar el inventario de fuentes en "
+            '<a href="/coverage/">Cobertura y fuentes</a>.</p>'
+        )
+
+    calc_script = (
+        "<script>(function(){"
+        "var kwhEl=document.getElementById('calc-kwh');"
+        "var priceEl=document.getElementById('calc-price');"
+        "var consEl=document.getElementById('calc-cons');"
+        "var costOut=document.getElementById('out-cost');"
+        "var kmOut=document.getElementById('out-km');"
+        "var per100Out=document.getElementById('out-per100');"
+        "var basisEl=document.getElementById('calc-basis');"
+        "var errEl=document.getElementById('calc-error');"
+        "var buttons=Array.prototype.slice.call(document.querySelectorAll('.preset-btn'));"
+        "function parseRaw(el){var s=String(el.value||'').trim().replace(',','.');if(!s)return {empty:true,val:null};var v=Number(s);if(!isFinite(v)||v<0)return {empty:false,invalid:true,val:null};return {empty:false,invalid:false,val:v};}"
+        "function fmtEur(v){if(v===null)return '—';var c=Math.floor(Number((v*100).toFixed(8))+0.5);return (c/100).toFixed(2).replace('.',',')+' €';}"
+        "function update(){"
+        "var rk=parseRaw(kwhEl),rp=parseRaw(priceEl),rc=parseRaw(consEl);"
+        "var badCons=rc.invalid||(rc.val!==null&&rc.val<=0);"
+        "if(rk.invalid||rp.invalid||badCons){"
+        "errEl.textContent='Introduce valores numéricos válidos (0 o superior para energía y tarifa; mayor que 0 para consumo).';"
+        "errEl.hidden=false;"
+        "}else{errEl.textContent='';errEl.hidden=true;}"
+        "var kwh=rk.val,price=rp.val,cons=(!badCons)?rc.val:null;"
+        "costOut.textContent=(kwh!==null&&price!==null)?fmtEur(kwh*price):'—';"
+        "kmOut.textContent=(kwh!==null&&cons!==null&&cons>0)?Math.round((kwh/cons)*100)+' km':'—';"
+        "per100Out.textContent=(price!==null&&cons!==null&&cons>0)?fmtEur(cons*price):'—';"
+        "}"
+        "buttons.forEach(function(btn){btn.addEventListener('click',function(){"
+        "priceEl.value=btn.getAttribute('data-price')||'';"
+        "basisEl.textContent=btn.getAttribute('data-basis')||'';"
+        "buttons.forEach(function(b){b.setAttribute('aria-pressed',b===btn?'true':'false');});"
+        "update();"
+        "});});"
+        "priceEl.addEventListener('input',function(){"
+        "buttons.forEach(function(b){b.setAttribute('aria-pressed','false');});"
+        "basisEl.textContent='Tarifa personalizada introducida manualmente.';"
+        "update();"
+        "});"
+        "kwhEl.addEventListener('input',update);"
+        "consEl.addEventListener('input',update);"
+        "update();"
+        "})();</script>"
+    )
+
+    body = (
+        _nav("/calculadora-coste-recarga/")
+        + "<h1>Calculadora de coste de recarga de coche eléctrico</h1>"
+        + f"<p>Estima cuánto cuesta cargar tu coche eléctrico usando las tarifas por kWh disponibles en el catálogo de Volta Go "
+        + f"(catálogo del {data_date}) o introduciendo la tarifa exacta del operador que vayas a utilizar.</p>"
+        + metrics_html
+        + scope_notice
+        + '<section class="card" aria-labelledby="calc-heading">'
+        + '<h2 id="calc-heading" style="margin-top:0">Calcula tu sesión</h2>'
+        + (f"<p class=\"muted\">Elige una referencia del catálogo cargado o escribe tu propia tarifa en €/kWh:</p>{preset_buttons}" if presets else "")
+        + '<form id="charge-calc" onsubmit="return false" novalidate>'
+        + '<div class="form-grid">'
+        + '<div class="field"><label for="calc-kwh">Energía a cargar (kWh)</label>'
+        + f'<input id="calc-kwh" type="number" inputmode="decimal" min="0" step="1" value="{int(default_kwh)}"></div>'
+        + '<div class="field"><label for="calc-price">Tarifa (€/kWh)</label>'
+        + f'<input id="calc-price" type="number" inputmode="decimal" min="0" step="any" value="{_e(price_attr)}" placeholder="0,00"></div>'
+        + '<div class="field"><label for="calc-cons">Consumo medio (kWh/100 km)</label>'
+        + f'<input id="calc-cons" type="number" inputmode="decimal" min="1" step="0.5" value="{int(default_consumption)}"></div>'
+        + "</div></form>"
+        + '<p id="calc-error" class="error-msg" role="alert" hidden></p>'
+        + f'<p id="calc-basis" class="muted" style="font-size:.9rem">{_e(default_basis)}</p>'
+        + '<div class="result-grid" role="status" aria-live="polite">'
+        + f'<div class="result-box"><div class="result-label">Coste estimado</div><div id="out-cost" class="result-value">{initial_cost}</div></div>'
+        + f'<div class="result-box"><div class="result-label">Autonomía aproximada</div><div id="out-km" class="result-value">{initial_km}</div></div>'
+        + f'<div class="result-box"><div class="result-label">Coste por 100 km</div><div id="out-per100" class="result-value">{initial_per_100}</div></div>'
+        + "</div>"
+        + '<noscript><p class="muted" style="margin-top:10px">Activa JavaScript para recalcular al instante; abajo tienes los costes precalculados con los datos del catálogo.</p></noscript>'
+        + '<div class="notice"><strong>Qué no incluye este cálculo:</strong> posibles tarifas de aparcamiento, cobros por minuto, cuotas de inicio de sesión o recargos por ocupación. Volta Go no cobra ni inicia recargas; comprueba siempre el precio final en la app del operador antes de enchufar.</div>'
+        + "</section>"
+        + ref_table_html
+        + source_table_html
+        + '<p><a class="cta" href="/">Buscar puntos por precio en el mapa</a>'
+        + '<a class="cta secondary" href="/cargadores">Ver ciudades en España</a></p>'
+        + calc_script
+    )
+    json_ld = {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "Calculadora de coste de recarga de coche eléctrico | Volta Go",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "Web",
+        "inLanguage": "es",
+        "url": f"{SITE_URL}/calculadora-coste-recarga/",
+    }
+    return _page(
+        "Calculadora de coste de recarga de coche eléctrico | Volta Go",
+        "Calcula el coste de recargar un coche eléctrico con las tarifas por kWh disponibles en el catálogo de Volta Go en España.",
+        "/calculadora-coste-recarga/",
+        body,
+        json_ld,
+    )
+
+
 def render_compare_electromaps(index: SiteIndex) -> str:
     body = (
         _nav("/comparar/electromaps/")
@@ -524,7 +1120,8 @@ def render_compare_electromaps(index: SiteIndex) -> str:
         + "</ul></div>"
         + "<h2>Por qué muchos conductores combinan más de una app</h2>"
         + "<p>Ningún directorio cubre el 100 % de los operadores ni garantiza que un poste no haya fallado hace cinco minutos. "
-        + "Un flujo habitual es descubrir opciones baratas o gratuitas y verificar fuentes oficiales en Volta Go y abrir la app del operador (o una app de pago como Electromaps) al llegar al punto.</p>"
+        + "Un flujo habitual es descubrir opciones baratas o gratuitas y verificar fuentes oficiales en Volta Go, estimar el coste en la "
+        + '<a href="/calculadora-coste-recarga/">calculadora de recarga</a> y abrir la app del operador (o una app de pago como Electromaps) al llegar al punto.</p>'
         + '<p class="muted">Comparativa revisada en diciembre de 2026. Las funciones, cobertura y tarifas de Electromaps y PlugShare pueden cambiar; '
         + 'consulta siempre <a href="https://www.electromaps.com/" rel="nofollow noopener">electromaps.com</a> y '
         + '<a href="https://www.plugshare.com/" rel="nofollow noopener">plugshare.com</a> para confirmar sus condiciones actuales.</p>'
@@ -589,11 +1186,16 @@ def render_use_cases(index: SiteIndex) -> str:
                 f'<a href="/cargadores/{ckey}">{_e(cname)}</a>'
                 for ckey, cname, _cnt in isl["cities"][:4]
             ) or "Ver en el mapa"
+            price_str = (
+                f"{_eur_kwh(isl['prices']['min_eur'])} – {_eur_kwh(isl['prices']['max_eur'])}"
+                if isl["prices"]["count"] > 0 else "Según operador"
+            )
             rows.append(
                 f"<tr><th scope=\"row\">{_e(isl['name'])}</th>"
                 f"<td class=\"num\">{_int(isl['total'])}</td>"
                 f"<td class=\"num\">{_int(isl['fast'])}</td>"
                 f"<td class=\"num\">{_int(isl['free'])}</td>"
+                f"<td class=\"num\">{price_str}</td>"
                 f"<td>{city_html}</td></tr>"
             )
         islands_table_html = (
@@ -601,7 +1203,7 @@ def render_use_cases(index: SiteIndex) -> str:
             '<div class="table-wrap" role="region" aria-label="Cobertura por isla en Canarias" tabindex="0">'
             "<table><thead><tr><th scope=\"col\">Isla</th><th scope=\"col\" class=\"num\">Puntos</th>"
             "<th scope=\"col\" class=\"num\">≥43 kW</th><th scope=\"col\" class=\"num\">Gratis</th>"
-            "<th scope=\"col\">Municipios</th></tr></thead>"
+            "<th scope=\"col\" class=\"num\">Rango publicado</th><th scope=\"col\">Municipios</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table></div>"
         )
     else:
@@ -645,7 +1247,8 @@ def render_use_cases(index: SiteIndex) -> str:
         + "El catálogo incluye redes municipales y autonómicas abiertas como <strong>València OpenData</strong>, <strong>Barcelona Endolla</strong>, "
         + "<strong>Madrid</strong>, <strong>Zaragoza</strong>, <strong>ICAEN Cataluña</strong>, <strong>Navarra IDENA</strong> y <strong>Castilla y León</strong>, "
         + "además de listas públicas de supermercados como Lidl.</p>"
-        + "<p>Antes de desplazarte, revisa en la ficha si el punto tiene límite de tiempo, requisito de cliente o tarifa de parking independiente.</p></div>"
+        + '<p>Antes de desplazarte, revisa en la ficha si el punto tiene límite de tiempo, requisito de cliente o tarifa de parking independiente, y calcula el coste en la '
+        + '<a href="/calculadora-coste-recarga/">calculadora de coste de recarga</a>.</p></div>'
         + '<div class="card"><h3>Viajes por carretera: corroborar antes de llegar</h3>'
         + "<p>Para trayectos largos conviene priorizar estaciones corroboradas por dos o más fuentes independientes y confirmar el estado en tiempo real en la app del operador antes de desviarte. "
         + 'Si quieres saber cuándo conviene complementar Volta Go con una app de pago o comunidad, revisa nuestra <a href="/comparar/electromaps/">comparativa con Electromaps y PlugShare</a>.</p></div>'
@@ -690,6 +1293,8 @@ def route(index: SiteIndex, path: str) -> Tuple[int, str, str, Dict[str, str]]:
         return 200, "application/xml; charset=utf-8", render_sitemap(index), {}
     if path == "/cargadores":
         return 200, html_type, render_index(index), {}
+    if path == "/calculadora-coste-recarga":
+        return 200, html_type, render_calculator(index), {}
     if path == "/comparar/electromaps":
         return 200, html_type, render_compare_electromaps(index), {}
     if path == "/casos-de-uso":

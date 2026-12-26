@@ -601,8 +601,16 @@ def price_from_text(text: str) -> Optional[float]:
         return 0.0
     if re.fullmatch(r"(?:0|0[,.]0+)(?:€|eur)?", low):
         return 0.0
-    m = re.search(r"(?:€|eur)?\s*([0-9]+[,.][0-9]{1,3})\s*(?:€|eur)?\s*/?\s*(?:kw|kwh|kwp)", text, re.I)
-    return fnum(m.group(1)) if m else None
+    # Require explicit energy-price context (currency or /kWh), never bare power ratings like "14,4kw" or "22 kW".
+    m = re.search(
+        r"(?:(?:€|eur)\s*([0-9]+[,.][0-9]{1,3})\s*/?\s*kwh\b|"
+        r"([0-9]+[,.][0-9]{1,3})\s*(?:(?:€|eur)\s*/?\s*kwh\b|/\s*kwh\b|(?:€|eur)\s*/\s*kw\b))",
+        text,
+        re.I,
+    )
+    if not m:
+        return None
+    return fnum(m.group(1) or m.group(2))
 
 
 def money_from_text(text: Any) -> Optional[float]:

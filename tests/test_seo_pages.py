@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 import unittest
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from scripts import ingest_sources as ing  # noqa: E402
 from scripts import seo_pages as sp  # noqa: E402
 
 
@@ -88,15 +90,15 @@ class SeoPagesTests(unittest.TestCase):
             "https://voltago.app/cargadores",
             "https://voltago.app/changelog/",
             "https://voltago.app/coverage/",
+            "https://voltago.app/calculadora-coste-recarga/",
             "https://voltago.app/comparar/electromaps/",
             "https://voltago.app/casos-de-uso/",
             "https://voltago.app/cargadores/valencia",
             f"https://voltago.app/cargador/{sp.station_slug(priced)}",
         ):
             self.assertIn(f"<loc>{expected}</loc>", sitemap)
-        self.assertNotIn("/calculadora-coste-recarga", sitemap)
         self.assertIn("<lastmod>2026-10-24</lastmod>", sitemap)
-        self.assertEqual(sitemap.count("<loc>"), 8)
+        self.assertEqual(sitemap.count("<loc>"), 9)
 
     def test_compare_electromaps_is_honest_and_grounded(self) -> None:
         index = sp.SiteIndex(city_rows(5), "2026-11-27T18:38:35Z")
@@ -110,7 +112,7 @@ class SeoPagesTests(unittest.TestCase):
             self.assertIn("no inicia ni cobra recargas", page)
             self.assertIn('href="/coverage/"', page)
             self.assertIn('<meta name="color-scheme" content="light dark">', page)
-            self.assertNotIn("/calculadora-coste-recarga", page)
+            self.assertIn('href="/calculadora-coste-recarga/"', page)
 
     def test_use_cases_covers_tenerife_canarias_dynamically(self) -> None:
         tenerife_rows = [
@@ -136,9 +138,9 @@ class SeoPagesTests(unittest.TestCase):
         self.assertIn("Canarias te recarga", page)
         self.assertIn('href="/cargadores/adeje"', page)
         self.assertIn("Gran Canaria", page)
-        self.assertNotIn("/calculadora-coste-recarga", page)
-        self.assertNotIn("Rango publicado", page)
-        self.assertNotIn("0,32 €/kWh", page)
+        self.assertIn('href="/calculadora-coste-recarga/"', page)
+        self.assertIn("Rango publicado", page)
+        self.assertIn("0,32 €/kWh", page)
 
         # Sample datasets without Canary rows degrade honestly with no broken island city links.
         mainland_index = sp.SiteIndex(city_rows(5), "2026-10-07T10:38:22Z")
@@ -146,6 +148,236 @@ class SeoPagesTests(unittest.TestCase):
         self.assertEqual(status_m, 200)
         self.assertIn("Canarias te recarga", mainland_page)
         self.assertNotIn('href="/cargadores/adeje"', mainland_page)
+
+    def test_p1_1_mapareve_end_to_end_max_price_from_raw_energy_prices(self) -> None:
+        # Real MapaREVE OCPI payload -> parse_mapareve_public_pages -> dedupe -> merge_cross_source_duplicates
+        reve_page = [{
+            "data": [{
+                "id": "reve-multi-1",
+                "name": "DISA CRISTIANOS I",
+                "address": "Av. Juan Carlos I, 10",
+                "postal_code": "38650",
+                "coordinates": {"latitude": "28.0533811", "longitude": "-16.7156587"},
+                "status": "AVAILABLE",
+                "total_evse": 1,
+                "owner": {"name": "DISA ENERGÍA", "website": "https://disagrupo.es"},
+                "evses": [{
+                    "evse_id": "ES*DIS*E001*1",
+                    "status": "AVAILABLE",
+                    "status_updated_at": "2026-11-20T12:00:00Z",
+                    "connectors": [{
+                        "id": "conn-1",
+                        "standard": "IEC_62196_T2_COMBO",
+                        "format": "CABLE",
+                        "max_electric_power": 50000,
+                        "tariffs": [{
+                            "tariff": {
+                                "id": "t-1",
+                                "currency": "EUR",
+                                "elements": [{
+                                    "price_components": [
+                                        {"type": "ENERGY", "price": 0.25},
+                                        {"type": "ENERGY", "price": 0.38},
+                                    ]
+                                }],
+                            }
+                        }],
+                    }],
+                }],
+            }],
+            "pagination": {"page": 1, "per_page": 20, "next": None, "total_count": 1, "total_pages": 1},
+        }]
+        parsed = ing.parse_mapareve_public_pages(reve_page)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["price_min"], 0.25)
+        self.assertEqual(parsed[0]["raw"]["energy_prices"], [0.25, 0.38])
+
+        # Also exercise cross-source merge with a higher-reliability DGT geometry-only row
+        dgt_row = {
+            **station("dgt_disa_1", city="Arona", sources=("DGT National Access Point charging registry",),
+                      price=None, name="DISA CRISTIANOS I", lat=28.0533811),
+            "lon": -16.7156587,
+            "source": "DGT National Access Point charging registry",
+            "source_url": "https://nap.dgt.es/s/disa-1",
+            "reliability": "official-registry",
+            "charge_claim": None,
+            "connectors": [],
+            "connector_labels": [],
+            "max_power_kw": None,
+        }
+        deduped = ing.dedupe([dgt_row, parsed[0]])
+        merged, _ = ing.merge_cross_source_duplicates(deduped)
+
+        for label, rows in (("standalone", parsed), ("merged", merged)):
+            with self.subTest(case=label):
+                index = sp.SiteIndex(rows, "2026-11-27T18:38:35Z")
+                self.assertAlmostEqual(index.price_stats["unconditional"]["max_eur"], 0.38, places=4)
+                status, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+                self.assertEqual(status, 200)
+                self.assertIn("0,38 €/kWh", page)
+                self.assertIn("19,00 €", page)   # 50 kWh * 0.38, not 12,50 €
+
+    def test_p1_2_osm_power_rating_note_and_outliers_excluded(self) -> None:
+        # Ingest parser must not turn power ratings ("14,4kw", "22 kW") into €/kWh prices
+        self.assertIsNone(ing.price_from_text("14,4kw"))
+        self.assertIsNone(ing.price_from_text("14,4 kW"))
+        self.assertIsNone(ing.price_from_text("22,0 kWp"))
+        self.assertAlmostEqual(ing.price_from_text("0,25€/kWh"), 0.25)
+        self.assertAlmostEqual(ing.price_from_text("€0.35 / kWh"), 0.35)
+        self.assertAlmostEqual(ing.price_from_text("0.19/kWh"), 0.19)
+
+        # Already-ingested Rubí 12 kW OSM row carrying price_min=14.4 from note "14,4kw"
+        rubi_osm = {
+            **station("osm_rubi", city="Rubí", sources=("OpenStreetMap public tags",), price=14.4, name="Rubí 12 kW", lat=41.49),
+            "lon": 2.03,
+            "free_condition": "14,4kw",
+            "charge_claim": {"source": "OpenStreetMap public tags", "price_min": 14.4, "summary": "note: 14,4kw"},
+            "raw": {"tags": {"note": "14,4kw"}},
+            "sources": [{"name": "OpenStreetMap public tags", "url": "https://osm.test/1", "evidence": "OSM note 14,4kw"}],
+        }
+        # Low-power note ("3,7kw") <= 5.0 €/kWh must also be rejected as a power rating
+        low_kw_osm = {
+            **station("osm_lowkw", city="Rubí", sources=("OpenStreetMap public tags",), price=3.7, name="Schuko 3,7kw", lat=41.49),
+            "lon": 2.04,
+            "free_condition": "3,7kw",
+            "charge_claim": {"source": "OpenStreetMap public tags", "price_min": 3.7, "summary": "note: 3,7kw"},
+            "raw": {"tags": {"note": "3,7kw"}},
+        }
+        # Implausible >5.0 €/kWh outlier even without a kW note
+        outlier = station("out1", city="Madrid", price=9.90, sources=("OpenStreetMap public tags",), lat=40.42)
+        valid = station("ok1", city="València", price=0.35, sources=("MapaREVE public OCPI snapshot",))
+
+        index = sp.SiteIndex([rubi_osm, low_kw_osm, outlier, valid], "2026-11-27T18:38:35Z")
+        self.assertEqual(index.price_stats["unconditional"]["count"], 1)
+        self.assertAlmostEqual(index.price_stats["unconditional"]["max_eur"], 0.35, places=4)
+        self.assertEqual(index.price_stats["excluded_outlier_count"], 3)
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        self.assertNotIn("14,40 €/kWh", page)
+        self.assertNotIn("720,00 €", page)
+        self.assertNotIn("3,70 €/kWh", page)
+        self.assertNotIn("9,90 €/kWh", page)
+        self.assertIn("5,00 €/kWh", page)  # documents the transparent outlier cap
+
+    def test_part2_conditional_only_catalogue_shows_unavailable_not_022(self) -> None:
+        endolla_rows = [
+            {
+                **station(f"end{i}", city="Barcelona", price=0.22, sources=("Barcelona Endolla open data",)),
+                "charge_claim": {
+                    "type": "cheap",
+                    "source": "Endolla official conditional tariff",
+                    "price_min": 0.22,
+                    "summary": "€0.22/kWh applies only to normal charging in a B:SM car park during 00:00–07:59 with a subscription.",
+                },
+            }
+            for i in range(4)
+        ]
+        em_rows = [
+            station(f"em{i}", city="València", price=0.20, sources=("Electromaps web-map API",))
+            for i in range(3)
+        ]
+        index = sp.SiteIndex(endolla_rows + em_rows, "2026-11-27T18:38:35Z")
+        self.assertEqual(index.price_stats["unconditional"]["count"], 0)
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        self.assertIn('id="calc-price"', page)
+        self.assertIn('value=""', page)
+        self.assertNotIn('value="0.22"', page)
+        self.assertNotIn('value="0.20"', page)
+        self.assertNotIn("Costes orientativos con los datos del catálogo", page)
+        self.assertIn("Sin tarifa general", page)
+        self.assertIn("no contiene actualmente tarifas generales sin condiciones", page)
+
+    def test_part2_rounding_parity_half_up_server_and_js(self) -> None:
+        self.assertEqual(sp._eur(0.305 * 25), "7,63 €")
+        self.assertEqual(sp._eur(0.3225 * 50), "16,13 €")
+        self.assertEqual(sp._eur(0.035 * 30), "1,05 €")
+        self.assertEqual(sp._eur(0.305 * 50), "15,25 €")
+
+        s1 = station("r1", price=0.30, sources=("MapaREVE public OCPI snapshot",))
+        s2 = station("r2", price=0.31, sources=("MapaREVE public OCPI snapshot",))
+        index = sp.SiteIndex([s1, s2], "2026-11-27T18:38:35Z")
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        self.assertIn("7,63 €", page)   # 25 kWh * 0.305 half-up
+        self.assertIn("15,25 €", page)  # 50 kWh * 0.305
+
+        # Execute the rendered JS fmtEur function in Node to prove cent-for-cent parity with Python _eur
+        script_body = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        fmt_idx = script_body.index("function fmtEur")
+        update_idx = script_body.index("function update")
+        fmt_js = script_body[fmt_idx:update_idx]
+        js_check = (
+            fmt_js
+            + "console.log(JSON.stringify(["
+            + "fmtEur(0.305*25), fmtEur(0.3225*50), fmtEur(0.035*30), fmtEur(0.305*50), fmtEur(0.005*1)"
+            + "]));"
+        )
+        out = subprocess.run(["node", "-e", js_check], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), ["7,63 €", "16,13 €", "1,05 €", "15,25 €", "0,01 €"])
+
+    def test_part2_merged_record_undated_tariff_does_not_inherit_geometry_date(self) -> None:
+        merged = {
+            **station("m_date", city="València", price=0.35,
+                      sources=("DGT National Access Point charging registry", "MapaREVE public OCPI snapshot")),
+            "source": "DGT National Access Point charging registry",
+            "source_fetched_at": "2026-11-20T10:00:00Z",
+            "charge_claim": {"source": "MapaREVE public OCPI snapshot", "price_min": 0.35},
+            "sources": [
+                {"name": "DGT National Access Point charging registry", "url": "https://nap.dgt.es/1",
+                 "source_fetched_at": "2026-11-20T10:00:00Z"},
+                {"name": "MapaREVE public OCPI snapshot", "url": "https://mapareve.es/1"},
+            ],
+        }
+        src_name, src_date = sp._price_source(merged)
+        self.assertEqual(src_name, "MapaREVE public OCPI snapshot")
+        self.assertIsNone(src_date)
+        index = sp.SiteIndex([merged], "2026-11-27T18:38:35Z")
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        sources_section = page.split("Fuentes que aportan estas tarifas", 1)[1]
+        self.assertNotIn("2026-11-20", sources_section)
+        self.assertNotIn(">2026-11-27<", sources_section)
+        self.assertIn("Fecha desconocida", sources_section)
+
+    def test_part2_station_count_caption_matches_reference_count(self) -> None:
+        endolla_rows = [
+            {
+                **station(f"end{i}", city="Barcelona", price=0.22, sources=("Barcelona Endolla open data",)),
+                "charge_claim": {
+                    "type": "cheap",
+                    "source": "Endolla official conditional tariff",
+                    "price_min": 0.22,
+                    "summary": "€0.22/kWh applies only during 00:00–07:59 with a subscription.",
+                },
+            }
+            for i in range(4)
+        ]
+        em_rows = [station(f"em{i}", price=0.20, sources=("Electromaps web-map API",)) for i in range(2)]
+        uncond = [
+            station("u1", price=0.40, sources=("MapaREVE public OCPI snapshot",)),
+            station("u2", price=0.45, sources=("MapaREVE public OCPI snapshot",)),
+            station("u3", price=0.50, sources=("MapaREVE public OCPI snapshot",)),
+        ]
+        index = sp.SiteIndex(endolla_rows + em_rows + uncond, "2026-11-27T18:38:35Z")
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        self.assertNotIn("Mediana publicada", page)
+        self.assertIn('value="0.45"', page)
+        self.assertIn("sobre las 3 estaciones de referencia", page)
+        self.assertNotIn("sobre las 9 estaciones", page)
+        self.assertIn("excluidas 6", page)
+
+    def test_part2_dc_below_43kw_and_subcent_multiplication(self) -> None:
+        dc24 = dict(
+            station("dc24", price=0.45, sources=("MapaREVE public OCPI snapshot",)),
+            connector_labels=["CCS2"],
+            max_power_kw=24,
+        )
+        index = sp.SiteIndex([dc24], "2026-11-27T18:38:35Z")
+        self.assertEqual(index.price_stats["ac"]["count"], 0)
+        self.assertEqual(index.price_stats["fast"]["count"], 1)
+
+        low = station("low1", price=0.035, sources=("València OpenData",))
+        low_index = sp.SiteIndex([low], "2026-11-27T18:38:35Z")
+        _, _, low_page, _ = sp.route(low_index, "/calculadora-coste-recarga/")
+        self.assertIn('value="0.035"', low_page)
+        self.assertIn("1,05 €", low_page)
 
     def test_p2_competitor_claims_accurate_and_discloses_electromaps_data(self) -> None:
         index = sp.SiteIndex(city_rows(5), "2026-11-27T18:38:35Z")
@@ -224,8 +456,8 @@ class SeoPagesTests(unittest.TestCase):
         index = sp.SiteIndex(city_rows(5), None)
         self.assertEqual(sp.route(index, "/cargadores/atlantis")[0], 404)
         self.assertEqual(sp.route(index, "/cargador/nope-00000000")[0], 404)
-        self.assertEqual(sp.route(index, "/calculadora-coste-recarga/")[0], 404)
-        self.assertFalse(sp.handles_path("/calculadora-coste-recarga/"))
+        self.assertEqual(sp.route(index, "/calculadora-coste-recarga/")[0], 200)
+        self.assertTrue(sp.handles_path("/calculadora-coste-recarga/"))
         self.assertEqual(sp.route(index, "/cargadores/valencia/")[0], 200)
 
 
@@ -246,7 +478,7 @@ class CrawlableRouteTests(unittest.TestCase):
                     self.assertIn("/cargadores/valencia", sitemap)
                     self.assertIn("<loc>https://voltago.app/changelog/</loc>", sitemap)
                     self.assertIn("<loc>https://voltago.app/coverage/</loc>", sitemap)
-                    self.assertNotIn("/calculadora-coste-recarga", sitemap)
+                    self.assertIn("<loc>https://voltago.app/calculadora-coste-recarga/</loc>", sitemap)
                     self.assertIn("<loc>https://voltago.app/comparar/electromaps/</loc>", sitemap)
                     self.assertIn("<loc>https://voltago.app/casos-de-uso/</loc>", sitemap)
                 head = urllib.request.Request(base + "/sitemap.xml", method="HEAD")
@@ -254,6 +486,8 @@ class CrawlableRouteTests(unittest.TestCase):
                     self.assertEqual(response.status, 200)
                     self.assertEqual(response.headers["Content-Type"], "application/xml; charset=utf-8")
                 for guide_path, expected_text in (
+                    ("/calculadora-coste-recarga/", "Calculadora de coste de recarga"),
+                    ("/calculadora-coste-recarga", "Calculadora de coste de recarga"),
                     ("/comparar/electromaps/", "Volta Go frente a Electromaps y PlugShare"),
                     ("/comparar/electromaps", "Volta Go frente a Electromaps y PlugShare"),
                     ("/casos-de-uso/", "Tenerife y Canarias"),
@@ -266,7 +500,7 @@ class CrawlableRouteTests(unittest.TestCase):
                     guide_head = urllib.request.Request(base + guide_path, method="HEAD")
                     with urllib.request.urlopen(guide_head) as response:
                         self.assertEqual(response.status, 200, f"HEAD {guide_path}")
-                for missing_path in ("/cargador/nope-00000000", "/comparar/other", "/casos-de-uso/nope", "/calculadora-coste-recarga/"):
+                for missing_path in ("/cargador/nope-00000000", "/comparar/other", "/casos-de-uso/nope"):
                     with self.assertRaises(urllib.error.HTTPError) as caught:
                         urllib.request.urlopen(base + missing_path)
                     self.assertEqual(caught.exception.code, 404, missing_path)
