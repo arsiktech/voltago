@@ -53,7 +53,7 @@ CANARY_ISLAND_SLUGS = frozenset({
 })
 _TRUNCATED_CITY_RE = re.compile(r"(?:^|\s)(?:de|del|de\s+la|de\s+los|de\s+las)$", re.I)
 _CONDITIONAL_SUMMARY_RE = re.compile(
-    r"\b(?:subscription|membership|subscriber|suscripci[oó]n|abonado|night[- ]only|00:00|only to)\b",
+    r"\b(?:subscription|membership|subscriber|suscripci[oó]n|abonad[oa]s?|abono|socios?|solo\s+clientes?|night[- ]only|00:00|only to)\b",
     re.I,
 )
 _DC_CONNECTOR_RE = re.compile(r"\b(?:ccs1?|ccs2?|chademo|nacs|j3400|gb/t\s*dc|dc|supercharger)\b", re.I)
@@ -154,8 +154,8 @@ def _value_token_pattern(value: float) -> str:
     return rf"(?<![0-9]){re.escape(trimmed)}(?:[,.]0+)?(?![0-9])"
 
 
-def _looks_like_power_rating_price(record: Dict[str, Any], value: float) -> bool:
-    """Detect already-ingested prices that actually came from a power note (e.g. '14,4kw', '3,7kW')."""
+def _looks_like_invalid_price_text(record: Dict[str, Any], value: float) -> bool:
+    """Reject already-ingested prices backed by power notes, non-EUR currencies, negative signs, inequalities, or bare /kW."""
     texts: List[str] = []
     for text in (record.get("free_condition"), (record.get("charge_claim") or {}).get("summary")):
         if isinstance(text, str) and text.strip():
@@ -175,87 +175,191 @@ def _looks_like_power_rating_price(record: Dict[str, Any], value: float) -> bool
         return False
     combined = " ".join(texts)
     num_pat = _value_token_pattern(value)
-    # If the text carries an explicit €/kWh or /kWh tariff for this number, treat it as a real tariff.
-    if re.search(rf"(?:(?:€|eur)\s*{num_pat}\s*/?\s*kwh\b|{num_pat}\s*(?:(?:€|eur)\s*/?\s*kwh\b|/\s*kwh\b))", combined, re.I):
+    # Reject explicit negative sign, inequality, or non-EUR currency right before this number.
+    if re.search(rf"(?:[<>]=?|-|\$|£|¥|\b(?:usd|gbp|chf)\b)\s*(?:€|\beur\b)?\s*{num_pat}", combined, re.I):
+        return True
+    # Valid EUR energy tariff for this number (including València's explicit "€/kWp" and "EUR .../kW h").
+    if re.search(
+        rf"(?:(?:€|\beur\b)\s*{num_pat}\s*/?\s*(?:kw\s*h|kwp)\b|{num_pat}\s*(?:(?:€|\beur\b)\s*/?\s*(?:kw\s*h|kwp)\b|/\s*kw\s*h\b))",
+        combined,
+        re.I,
+    ):
         return False
-    # Bare power rating (e.g. "14,4kw", "3,7 kW", "22 kWp") without currency-per-unit prefix.
-    return bool(re.search(rf"(?<![€/\w]){num_pat}\s*kwp?\b(?!h)", combined, re.I))
+    # Ambiguous €/kW without 'h' or 'p' (e.g. "0.35 €/kW") or bare power rating ("14,4kw", "22,0 kWp").
+    if re.search(rf"{num_pat}\s*(?:(?:€|\beur\b)\s*/\s*kw\b(?!\s*[hp])|kwp?\b(?!\s*h))", combined, re.I):
+        return True
+    if re.search(rf"(?:€|\beur\b)\s*{num_pat}\s*/\s*kw\b(?!\s*[hp])", combined, re.I):
+        return True
+    return False
+
+
+def _is_non_eur_currency(value: Any) -> bool:
+    code = str(value or "").strip().upper()
+    return bool(code) and code != "EUR"
+
+
+def _connector_current(conn: Dict[str, Any]) -> Optional[str]:
+    tokens = [
+        str(conn.get(key)).strip()
+        for key in ("type", "label", "current", "power_type")
+        if isinstance(conn.get(key), str) and str(conn.get(key)).strip()
+    ]
+    has_dc = any(_DC_CONNECTOR_RE.search(tok) for tok in tokens)
+    has_ac = any(_AC_CONNECTOR_RE.search(tok) and not _DC_CONNECTOR_RE.search(tok) for tok in tokens)
+    if has_dc and not has_ac:
+        return "dc"
+    if has_ac and not has_dc:
+        return "ac"
+    return None
+
+
+def _connector_valid_prices(conn: Dict[str, Any], record: Dict[str, Any]) -> Tuple[List[float], bool]:
+    """Return (valid_positive_eur_prices, rejected_any) explicitly attached to a single connector."""
+    if _is_non_eur_currency(conn.get("currency")):
+        return [], True
+    conn_raw = conn.get("raw") if isinstance(conn.get("raw"), dict) else {}
+    if _is_non_eur_currency(conn_raw.get("currency")):
+        return [], True
+    raw_candidates: List[float] = []
+    for key in ("price_kwh", "energy_price"):
+        val = _finite_positive(conn.get(key))
+        if val is not None:
+            raw_candidates.append(val)
+    for raw_price in conn_raw.get("energy_prices") or []:
+        val = _finite_positive(raw_price)
+        if val is not None:
+            raw_candidates.append(val)
+    if not raw_candidates:
+        return [], False
+    valid = [
+        val for val in raw_candidates
+        if val <= MAX_PLAUSIBLE_EUR_PER_KWH and not _looks_like_invalid_price_text(record, val)
+    ]
+    return valid, (len(valid) < len(raw_candidates))
 
 
 def _station_price_bounds(record: Dict[str, Any]) -> Tuple[Optional[float], Optional[float], bool]:
-    """Return (min_eur_kwh, max_eur_kwh, excluded_as_outlier) across all emitted per-kWh tariff fields."""
-    if record.get("is_free"):
-        return None, None, False
+    """Return (min_eur_kwh, max_eur_kwh, excluded_as_outlier) across all emitted EUR per-kWh tariff fields."""
+    claim = record.get("charge_claim") if isinstance(record.get("charge_claim"), dict) else {}
+    if _is_non_eur_currency(record.get("currency")) or _is_non_eur_currency(claim.get("currency")):
+        return None, None, True
     candidates: List[float] = []
-    for key in ("price_min", "price_max"):
-        val = _finite_positive(record.get(key))
-        if val is not None:
-            candidates.append(val)
-    claim = record.get("charge_claim")
-    if isinstance(claim, dict):
+    rejected_any = False
+
+    # Always inspect connector-level prices first so a free AC connector never hides a paid DC connector.
+    for conn in record.get("connectors") or []:
+        if not isinstance(conn, dict):
+            continue
+        c_valid, c_rej = _connector_valid_prices(conn, record)
+        candidates.extend(c_valid)
+        if c_rej:
+            rejected_any = True
+
+    if not record.get("is_free") or candidates:
+        for key in ("price_min", "price_max"):
+            val = _finite_positive(record.get(key))
+            if val is not None:
+                candidates.append(val)
         for key in ("price_min", "price_max"):
             val = _finite_positive(claim.get(key))
             if val is not None:
                 candidates.append(val)
-    for entry in record.get("pricing") or []:
-        if not isinstance(entry, dict):
-            continue
-        currency = str(entry.get("currency") or "EUR").upper()
-        unit = str(entry.get("unit") or "kwh").strip().lower()
-        if currency != "EUR" or (unit and unit != "kwh"):
-            continue
-        for key in ("price", "price_kwh", "eur_per_kwh"):
-            val = _finite_positive(entry.get(key))
-            if val is not None:
-                candidates.append(val)
-    tariff_details = record.get("tariff_details")
-    if isinstance(tariff_details, dict):
-        val = _finite_positive(tariff_details.get("energy_eur_per_kwh"))
-        if val is not None:
-            candidates.append(val)
-        for comp in tariff_details.get("components") or []:
-            if not isinstance(comp, dict) or str(comp.get("type") or "").upper() != "ENERGY":
-                continue
-            unit = str(comp.get("unit") or "kwh").strip().lower()
-            if unit and unit != "kwh":
-                continue
-            val = _finite_positive(comp.get("price"))
-            if val is not None:
-                candidates.append(val)
-    raw = record.get("raw")
-    if isinstance(raw, dict):
-        for raw_price in raw.get("energy_prices") or []:
+        for raw_price in record.get("energy_prices") or []:
             val = _finite_positive(raw_price)
             if val is not None:
                 candidates.append(val)
-    for conn in record.get("connectors") or []:
-        if not isinstance(conn, dict):
-            continue
-        for key in ("price_kwh", "energy_price"):
-            val = _finite_positive(conn.get(key))
-            if val is not None:
-                candidates.append(val)
-        conn_raw = conn.get("raw")
-        if isinstance(conn_raw, dict):
-            for raw_price in conn_raw.get("energy_prices") or []:
-                val = _finite_positive(raw_price)
+        for entry in record.get("pricing") or []:
+            if not isinstance(entry, dict):
+                continue
+            if _is_non_eur_currency(entry.get("currency")):
+                rejected_any = True
+                continue
+            unit = str(entry.get("unit") or "kwh").strip().lower()
+            if unit and unit != "kwh":
+                continue
+            for key in ("price", "price_kwh", "eur_per_kwh"):
+                val = _finite_positive(entry.get(key))
                 if val is not None:
                     candidates.append(val)
+        tariff_details = record.get("tariff_details")
+        if isinstance(tariff_details, dict):
+            if _is_non_eur_currency(tariff_details.get("currency")):
+                rejected_any = True
+            else:
+                val = _finite_positive(tariff_details.get("energy_eur_per_kwh"))
+                if val is not None:
+                    candidates.append(val)
+                for comp in tariff_details.get("components") or []:
+                    if not isinstance(comp, dict) or str(comp.get("type") or "").upper() != "ENERGY":
+                        continue
+                    if _is_non_eur_currency(comp.get("currency")):
+                        rejected_any = True
+                        continue
+                    unit = str(comp.get("unit") or "kwh").strip().lower()
+                    if unit and unit != "kwh":
+                        continue
+                    val = _finite_positive(comp.get("price"))
+                    if val is not None:
+                        candidates.append(val)
+        raw = record.get("raw")
+        if isinstance(raw, dict):
+            if _is_non_eur_currency(raw.get("currency")):
+                rejected_any = True
+            else:
+                for raw_price in raw.get("energy_prices") or []:
+                    val = _finite_positive(raw_price)
+                    if val is not None:
+                        candidates.append(val)
+
     if not candidates:
-        return None, None, False
+        return None, None, rejected_any
     valid = [
         val for val in candidates
-        if val <= MAX_PLAUSIBLE_EUR_PER_KWH and not _looks_like_power_rating_price(record, val)
+        if val <= MAX_PLAUSIBLE_EUR_PER_KWH and not _looks_like_invalid_price_text(record, val)
     ]
     if not valid:
         return None, None, True
     return min(valid), max(valid), False
 
 
+def _has_structured_tariff_conditions(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("usable_as_simple_energy_price") is False:
+        return True
+    if obj.get("conditional") is True or obj.get("has_non_energy_cost") is True or obj.get("conditional_free") is True:
+        return True
+    conditions = obj.get("conditions")
+    if isinstance(conditions, (list, tuple, set)) and any(str(c).strip() for c in conditions):
+        return True
+    if isinstance(conditions, str) and conditions.strip():
+        return True
+    for key in ("hour_eur", "minimum_eur"):
+        if _finite_positive(obj.get(key)) is not None:
+            return True
+    for comp in obj.get("components") or []:
+        if isinstance(comp, dict) and str(comp.get("type") or "").upper() in {"TIME", "MINIMUM", "FLAT", "FREE_PERIOD"}:
+            return True
+    return False
+
+
 def _tariff_caveat(record: Dict[str, Any], source_name: str) -> Optional[str]:
-    """Identify tariffs that skew a general public median (conditional subscriber or ingest-capped)."""
+    """Identify tariffs that skew a general public median: structured conditions first, then text/ingest rules."""
+    raw = record.get("raw") if isinstance(record.get("raw"), dict) else {}
+    detail_tariff = (raw.get("detail") or {}).get("tariff") if isinstance(raw.get("detail"), dict) else None
+    claim = record.get("charge_claim") if isinstance(record.get("charge_claim"), dict) else {}
+    for structured in (record.get("tariff_details"), detail_tariff, claim):
+        if _has_structured_tariff_conditions(structured):
+            return "conditional"
+    access = record.get("access") if isinstance(record.get("access"), dict) else {}
+    access_claim = record.get("access_claim") if isinstance(record.get("access_claim"), dict) else {}
+    if (
+        access.get("level") == "restricted"
+        or access_claim.get("level") == "restricted"
+        or record.get("price_claim_type") == "access_limited_free"
+    ):
+        return "conditional"
     low_src = source_name.casefold()
-    claim = record.get("charge_claim") or {}
     summary = str(claim.get("summary") or record.get("free_condition") or "")
     if "conditional" in low_src or _CONDITIONAL_SUMMARY_RE.search(summary):
         return "conditional"
@@ -404,7 +508,7 @@ class SiteIndex:
                 free_count += 1
                 src_name, _src_date = _price_source(record)
                 free_sources[src_name] += 1
-            elif price_lo is not None and price_hi is not None:
+            if price_lo is not None and price_hi is not None:
                 src_name, src_date = _price_source(record)
                 caveat = _tariff_caveat(record, src_name)
                 if caveat == "conditional":
@@ -416,7 +520,38 @@ class SiteIndex:
                 if caveat is None:
                     uncond_mins.append(price_lo)
                     uncond_maxs.append(price_hi)
-                if current == "dc" or (current == "both" and power is not None and power >= FAST_POWER_MIN_KW):
+
+                # Attribute AC/DC presets strictly from per-connector tariffs when present;
+                # fall back to station-level tariff ONLY for purely AC or purely DC stations.
+                conn_ac: List[float] = []
+                conn_dc: List[float] = []
+                has_connector_prices = False
+                for conn in record.get("connectors") or []:
+                    if not isinstance(conn, dict):
+                        continue
+                    c_prices, _ = _connector_valid_prices(conn, record)
+                    if not c_prices:
+                        continue
+                    has_connector_prices = True
+                    c_cur = _connector_current(conn)
+                    if c_cur == "ac":
+                        conn_ac.extend(c_prices)
+                    elif c_cur == "dc":
+                        conn_dc.extend(c_prices)
+                if has_connector_prices:
+                    if conn_ac:
+                        ac_mins.append(min(conn_ac))
+                        ac_maxs.append(max(conn_ac))
+                        if caveat is None:
+                            uncond_ac_mins.append(min(conn_ac))
+                            uncond_ac_maxs.append(max(conn_ac))
+                    if conn_dc:
+                        fast_mins.append(min(conn_dc))
+                        fast_maxs.append(max(conn_dc))
+                        if caveat is None:
+                            uncond_fast_mins.append(min(conn_dc))
+                            uncond_fast_maxs.append(max(conn_dc))
+                elif current == "dc":
                     fast_mins.append(price_lo)
                     fast_maxs.append(price_hi)
                     if caveat is None:
@@ -428,6 +563,7 @@ class SiteIndex:
                     if caveat is None:
                         uncond_ac_mins.append(price_lo)
                         uncond_ac_maxs.append(price_hi)
+
                 by_source_mins[src_name].append(price_lo)
                 by_source_maxs[src_name].append(price_hi)
                 if caveat and src_name not in by_source_caveat:
@@ -972,7 +1108,7 @@ def render_calculator(index: SiteIndex) -> str:
         "var basisEl=document.getElementById('calc-basis');"
         "var errEl=document.getElementById('calc-error');"
         "var buttons=Array.prototype.slice.call(document.querySelectorAll('.preset-btn'));"
-        "function parseRaw(el){var s=String(el.value||'').trim().replace(',','.');if(!s)return {empty:true,val:null};var v=Number(s);if(!isFinite(v)||v<0)return {empty:false,invalid:true,val:null};return {empty:false,invalid:false,val:v};}"
+        "function parseRaw(el){var s=String(el.value||'').trim();if(!s)return {empty:true,invalid:false,val:null};if(!/^[0-9]+(?:[.,][0-9]+)?$/.test(s))return {empty:false,invalid:true,val:null};var v=Number(s.replace(',','.'));if(!isFinite(v)||v<0||v>100000)return {empty:false,invalid:true,val:null};return {empty:false,invalid:false,val:v};}"
         "function fmtEur(v){if(v===null)return '—';var c=Math.floor(Number((v*100).toFixed(8))+0.5);return (c/100).toFixed(2).replace('.',',')+' €';}"
         "function update(){"
         "var rk=parseRaw(kwhEl),rp=parseRaw(priceEl),rc=parseRaw(consEl);"
@@ -1016,11 +1152,11 @@ def render_calculator(index: SiteIndex) -> str:
         + '<form id="charge-calc" onsubmit="return false" novalidate>'
         + '<div class="form-grid">'
         + '<div class="field"><label for="calc-kwh">Energía a cargar (kWh)</label>'
-        + f'<input id="calc-kwh" type="number" inputmode="decimal" min="0" step="1" value="{int(default_kwh)}"></div>'
+        + f'<input id="calc-kwh" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" value="{int(default_kwh)}"></div>'
         + '<div class="field"><label for="calc-price">Tarifa (€/kWh)</label>'
-        + f'<input id="calc-price" type="number" inputmode="decimal" min="0" step="any" value="{_e(price_attr)}" placeholder="0,00"></div>'
+        + f'<input id="calc-price" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" value="{_e(price_attr)}" placeholder="0,00"></div>'
         + '<div class="field"><label for="calc-cons">Consumo medio (kWh/100 km)</label>'
-        + f'<input id="calc-cons" type="number" inputmode="decimal" min="1" step="0.5" value="{int(default_consumption)}"></div>'
+        + f'<input id="calc-cons" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" value="{int(default_consumption)}"></div>'
         + "</div></form>"
         + '<p id="calc-error" class="error-msg" role="alert" hidden></p>'
         + f'<p id="calc-basis" class="muted" style="font-size:.9rem">{_e(default_basis)}</p>'

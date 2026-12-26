@@ -601,16 +601,26 @@ def price_from_text(text: str) -> Optional[float]:
         return 0.0
     if re.fullmatch(r"(?:0|0[,.]0+)(?:€|eur)?", low):
         return 0.0
-    # Require explicit energy-price context (currency or /kWh), never bare power ratings like "14,4kw" or "22 kW".
-    m = re.search(
-        r"(?:(?:€|eur)\s*([0-9]+[,.][0-9]{1,3})\s*/?\s*kwh\b|"
-        r"([0-9]+[,.][0-9]{1,3})\s*(?:(?:€|eur)\s*/?\s*kwh\b|/\s*kwh\b|(?:€|eur)\s*/\s*kw\b))",
-        text,
+    # Require explicit EUR energy-price context:
+    # - EUR/€ + amount + kWh / kW h / kWp (València municipal feed uses "€/kWp")
+    # - amount + /kWh or /kW h (never bare power ratings like "14,4kw" / "22,0 kWp" or ambiguous "0.35 €/kW")
+    pattern = re.compile(
+        r"(?<![0-9.,])(?:"
+        r"(?:€|\beur\b)\s*(?P<n1>[0-9]+[,.][0-9]{1,3})\s*/?\s*(?:kw\s*h|kwp)\b"
+        r"|"
+        r"(?P<n2>[0-9]+[,.][0-9]{1,3})\s*(?:(?:€|\beur\b)\s*/?\s*(?:kw\s*h|kwp)\b|/\s*kw\s*h\b)"
+        r")",
         re.I,
     )
-    if not m:
-        return None
-    return fnum(m.group(1) or m.group(2))
+    bad_prefix = re.compile(r"(?:[<>]=?|-|\$|£|¥|\b(?:usd|gbp|chf|cad|aud|sek|nok|dkk|pln|czk)\b)\s*$", re.I)
+    for m in pattern.finditer(text):
+        prefix = text[max(0, m.start() - 12):m.start()]
+        if bad_prefix.search(prefix):
+            continue
+        val = fnum(m.group("n1") or m.group("n2"))
+        if val is not None and val >= 0:
+            return val
+    return None
 
 
 def money_from_text(text: Any) -> Optional[float]:
@@ -4123,6 +4133,31 @@ def loose_lidl_locator_match(records: List[Dict[str, Any]], official: Dict[str, 
     return len(nearby_same_postcode) == 1
 
 
+def _candidate_energy_prices(candidate: Dict[str, Any]) -> List[float]:
+    """Collect published per-kWh tariff bounds on a candidate so hardware replacement never drops max prices."""
+    vals: List[float] = []
+    for raw_val in (candidate.get("price_min"), candidate.get("price_max")):
+        num = fnum(raw_val)
+        if num is not None and num >= 0:
+            vals.append(round(num, 4))
+    for seq in (candidate.get("energy_prices"), (candidate.get("raw") or {}).get("energy_prices")):
+        if isinstance(seq, list):
+            for raw_val in seq:
+                num = fnum(raw_val)
+                if num is not None and num >= 0:
+                    vals.append(round(num, 4))
+    for conn in candidate.get("connectors") or []:
+        if not isinstance(conn, dict):
+            continue
+        conn_raw = conn.get("raw")
+        if isinstance(conn_raw, dict) and isinstance(conn_raw.get("energy_prices"), list):
+            for raw_val in conn_raw["energy_prices"]:
+                num = fnum(raw_val)
+                if num is not None and num >= 0:
+                    vals.append(round(num, 4))
+    return sorted(set(vals))
+
+
 def charge_price_candidates(items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Retain structured tariffs, not prices guessed from source-evidence prose.
 
@@ -4163,6 +4198,10 @@ def charge_price_candidates(items: Iterable[Dict[str, Any]]) -> List[Dict[str, A
                 "charge_claim": dict(claim) if claim else None,
                 "free_condition": candidate.get("free_condition") or "",
             }
+            energy_prices = _candidate_energy_prices(candidate)
+            if len(energy_prices) > 1 or (energy_prices and max(energy_prices) > price):
+                tariff["energy_prices"] = energy_prices
+                tariff["price_max"] = max(energy_prices)
             if candidate.get("pricing"):
                 tariff["pricing"] = list(candidate["pricing"])
             if candidate.get("tariff_details"):
@@ -4202,6 +4241,14 @@ def merge_charge_price(items: List[Dict[str, Any]], base: Dict[str, Any], *, pre
         chosen = next((it for it in eligible if it["price_min"] == base.get("price_min")
                        and it["source_url"].rstrip("/") == primary_url), eligible[0])
     base["price_min"] = chosen["price_min"]
+    if chosen.get("price_max") is not None:
+        base["price_max"] = chosen["price_max"]
+    else:
+        base.pop("price_max", None)
+    if chosen.get("energy_prices"):
+        base["energy_prices"] = list(chosen["energy_prices"])
+    else:
+        base.pop("energy_prices", None)
     base["charge_claim"] = chosen["charge_claim"]
     base["free_condition"] = chosen["free_condition"]
     if chosen.get("pricing"):
@@ -5575,7 +5622,11 @@ def mapareve_energy_prices(connector: Dict[str, Any]) -> List[float]:
     for tariff in connector.get("tariffs") or []:
         if not isinstance(tariff, dict):
             continue
-        elements = (tariff.get("tariff") or {}).get("elements")
+        inner = tariff.get("tariff") if isinstance(tariff.get("tariff"), dict) else {}
+        currency = str(inner.get("currency") or tariff.get("currency") or "").strip().upper()
+        if currency != "EUR":
+            continue
+        elements = inner.get("elements")
         if isinstance(elements, dict):
             elements = [elements]
         for element in elements or []:
@@ -5584,8 +5635,11 @@ def mapareve_energy_prices(connector: Dict[str, Any]) -> List[float]:
             for component in element.get("price_components") or []:
                 if not isinstance(component, dict) or str(component.get("type") or "").upper() != "ENERGY":
                     continue
+                comp_currency = str(component.get("currency") or currency).strip().upper()
+                if comp_currency != "EUR":
+                    continue
                 value = fnum(component.get("price"))
-                if value is not None:
+                if value is not None and value >= 0:
                     prices.append(value)
     return prices
 

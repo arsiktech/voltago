@@ -379,6 +379,241 @@ class SeoPagesTests(unittest.TestCase):
         self.assertIn('value="0.035"', low_page)
         self.assertIn("1,05 €", low_page)
 
+    def test_r1_p1_1_valencia_committed_tariffs_survive_reingest(self) -> None:
+        # Use the real committed València OpenData items from data/free_intelligence.json
+        data = json.loads((ROOT / "data" / "free_intelligence.json").read_text(encoding="utf-8"))
+        val_rows = [r for r in data["records"] if r.get("source") == "València OpenData"]
+        self.assertEqual(len(val_rows), 12)
+        features = []
+        for row in val_rows:
+            for item in (row.get("raw") or {}).get("items") or []:
+                features.append({
+                    "attributes": dict(item),
+                    "geometry": {"x": row["lon"], "y": row["lat"]},
+                })
+        payload = json.dumps({"features": features}).encode("utf-8")
+        reingested = []
+        with patch.object(ing, "cached_fetch", return_value=payload):
+            ing.source_valencia_municipal(reingested)
+        self.assertEqual(len(reingested), 12)
+        for rec in reingested:
+            self.assertIn(rec["price_min"], (0.07, 0.19), rec.get("name"))
+            self.assertEqual((rec.get("charge_claim") or {}).get("type"), "cheap")
+        self.assertAlmostEqual(ing.price_from_text("0,19 €/kWp"), 0.19)
+        self.assertAlmostEqual(ing.price_from_text("0,07€/kWp"), 0.07)
+        self.assertAlmostEqual(ing.price_from_text("EUR 0.45/kW h"), 0.45)
+
+    def test_r1_p1_2_calculator_uses_text_decimal_input_and_parses_spanish_comma(self) -> None:
+        index = sp.SiteIndex([station("v1", price=0.19, sources=("València OpenData",))], "2026-11-27T18:38:35Z")
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        self.assertNotIn('type="number"', page)
+        for field_id in ("calc-kwh", "calc-price", "calc-cons"):
+            self.assertIn(f'id="{field_id}" type="text" inputmode="decimal"', page)
+        script_body = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        p_idx = script_body.index("function parseRaw")
+        u_idx = script_body.index("function update")
+        helpers_js = script_body[p_idx:u_idx]
+        js_probe = (
+            helpers_js
+            + "const el = v => ({value: v});"
+            + "console.log(JSON.stringify({"
+            + "comma: fmtEur(30 * parseRaw(el('0,39')).val),"
+            + "dot: fmtEur(30 * parseRaw(el('0.39')).val),"
+            + "tie: fmtEur(25 * parseRaw(el('0,305')).val),"
+            + "neg: parseRaw(el('-10')).invalid,"
+            + "sci: parseRaw(el('1e308')).invalid,"
+            + "alpha: parseRaw(el('abc')).invalid,"
+            + "multi: parseRaw(el('1,2,3')).invalid"
+            + "}));"
+        )
+        out = json.loads(subprocess.run(["node", "-e", js_probe], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {
+            "comma": "11,70 €", "dot": "11,70 €", "tie": "7,63 €",
+            "neg": True, "sci": True, "alpha": True, "multi": True,
+        })
+
+    def test_r1_p1_3_nonempty_dgt_merge_preserves_mapareve_max_price(self) -> None:
+        reve_page = [{
+            "data": [{
+                "id": "reve-dgt-1",
+                "name": "DISA CRISTIANOS I",
+                "address": "Av. Juan Carlos I, 10",
+                "postal_code": "38650",
+                "coordinates": {"latitude": "28.0533811", "longitude": "-16.7156587"},
+                "status": "AVAILABLE",
+                "total_evse": 1,
+                "owner": {"name": "DISA ENERGÍA", "website": "https://disagrupo.es"},
+                "evses": [{
+                    "evse_id": "ES*DIS*E001*1",
+                    "status": "AVAILABLE",
+                    "status_updated_at": "2026-11-20T12:00:00Z",
+                    "connectors": [{
+                        "id": "conn-1",
+                        "standard": "IEC_62196_T2_COMBO",
+                        "format": "CABLE",
+                        "max_electric_power": 50000,
+                        "tariffs": [{
+                            "tariff": {
+                                "id": "t-1",
+                                "currency": "EUR",
+                                "elements": [{
+                                    "price_components": [
+                                        {"type": "ENERGY", "price": 0.25},
+                                        {"type": "ENERGY", "price": 0.38},
+                                    ]
+                                }],
+                            }
+                        }],
+                    }],
+                }],
+            }],
+            "pagination": {"page": 1, "per_page": 20, "next": None, "total_count": 1, "total_pages": 1},
+        }]
+        parsed = ing.parse_mapareve_public_pages(reve_page)
+        # Real DGT NAP record WITH non-empty official hardware inventory (overwrites MapaREVE connectors on merge)
+        dgt_nonempty = {
+            **station("dgt_real_1", city="Arona", sources=("DGT National Access Point charging registry",),
+                      price=None, name="DISA CRISTIANOS I", lat=28.0533811),
+            "lon": -16.7156587,
+            "source": "DGT National Access Point charging registry",
+            "source_url": "https://nap.dgt.es/s/disa-real-1",
+            "reliability": "official-charger-location-price-unknown",
+            "raw": {"official_hardware_inventory": True, "operator": "DISA ENERGÍA"},
+            "charge_claim": None,
+            "connectors": [
+                {"type": "CCS2", "count": 2, "power_kw": 50.0, "source_url": "https://nap.dgt.es/s/disa-real-1"},
+            ],
+            "connector_labels": ["CCS2"],
+            "max_power_kw": 50.0,
+        }
+        deduped = ing.dedupe([dict(dgt_nonempty), dict(parsed[0])])
+        merged, _ = ing.merge_cross_source_duplicates(deduped)
+        # Also test cross-source merge directly at ~15m offset (bypassing exact-coord dedupe)
+        dgt_offset = {**dgt_nonempty, "id": "dgt_real_2", "lat": 28.05348}
+        cross_merged, _ = ing.merge_cross_source_duplicates([dgt_offset, dict(parsed[0])])
+
+        for label, rows in (("dedupe+merge", merged), ("cross-merge", cross_merged)):
+            with self.subTest(case=label):
+                index = sp.SiteIndex(rows, "2026-11-27T18:38:35Z")
+                self.assertAlmostEqual(index.price_stats["unconditional"]["max_eur"], 0.38, places=4)
+                _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+                self.assertIn("0,38 €/kWh", page)
+                self.assertIn("19,00 €", page)
+
+    def test_r1_p1_4_mixed_connectors_attribute_ac_dc_strictly_and_free_ac_does_not_hide_paid_dc(self) -> None:
+        mixed_paid = {
+            **station("mix1", price=0.25, sources=("MapaREVE public OCPI snapshot",)),
+            "connector_labels": ["Type 2", "CCS2"],
+            "max_power_kw": 50.0,
+            "connectors": [
+                {"type": "Type 2", "power_kw": 22.0, "raw": {"energy_prices": [0.25]}},
+                {"type": "CCS2", "power_kw": 50.0, "raw": {"energy_prices": [0.38]}},
+            ],
+        }
+        idx_paid = sp.SiteIndex([mixed_paid], "2026-11-27T18:38:35Z")
+        self.assertAlmostEqual(idx_paid.price_stats["unconditional_ac"]["median_eur"], 0.25, places=4)
+        self.assertAlmostEqual(idx_paid.price_stats["unconditional_fast"]["median_eur"], 0.38, places=4)
+
+        mixed_free_ac = {
+            **station("mix2", free=True, sources=("MapaREVE public OCPI snapshot",)),
+            "connector_labels": ["Type 2", "CCS2"],
+            "max_power_kw": 50.0,
+            "connectors": [
+                {"type": "Type 2", "power_kw": 22.0, "raw": {"energy_prices": [0.0]}},
+                {"type": "CCS2", "power_kw": 50.0, "raw": {"energy_prices": [0.38]}},
+            ],
+        }
+        idx_mixed = sp.SiteIndex([mixed_free_ac], "2026-11-27T18:38:35Z")
+        self.assertEqual(idx_mixed.price_stats["unconditional"]["count"], 1)
+        self.assertAlmostEqual(idx_mixed.price_stats["unconditional_fast"]["median_eur"], 0.38, places=4)
+        self.assertEqual(idx_mixed.price_stats["unconditional_ac"]["count"], 0)
+        _, _, page, _ = sp.route(idx_mixed, "/calculadora-coste-recarga/")
+        self.assertIn("0,38 €/kWh", page)
+
+    def test_r1_p1_5_canarias_structured_conditional_tariff_excluded_from_reference(self) -> None:
+        from scripts import canarias_details as cd
+        from scripts import canarias_enrichment as ce
+
+        url = "https://canariasterecarga.com/es/p-socios-1/"
+        html_doc = (
+            '<div id="page-header"><div class="page-title"><h1>Punto de Recarga – Club Socios</h1></div></div>'
+            '<div id="page-content"><h1>Localización</h1><p>Calle Real 1</p>'
+            '<h1>Conectores <span>2 plazas</span></h1><p>Type 2 x2 22 kW</p>'
+            '<h1>Tarifa</h1><p>0,22 €/kWh solo socios con abono mensual</p></div>'
+        )
+        detail = cd.parse_canarias_detail(html_doc, url, fetched_at="2026-11-20T10:00:00Z")
+        self.assertTrue(detail["recognized"])
+        self.assertFalse(detail["tariff"]["usable_as_simple_energy_price"])
+        self.assertTrue(detail["tariff"]["conditions"])
+
+        rec = {
+            "id": "canarias_socios_1",
+            "name": "Estación Club Socios",
+            "address": "Calle Real 1",
+            "city": "Adeje",
+            "lat": 28.12,
+            "lon": -16.73,
+            "source": ce.SOURCE,
+            "source_url": url,
+            "reliability": "directory-page",
+            "price_min": None,
+            "is_free": False,
+            "connector_labels": ["Type 2"],
+            "max_power_kw": 22.0,
+            "raw": {"source_record_id": "socios-1"},
+            "sources": [{"name": ce.SOURCE, "url": url, "evidence": "Listed."}],
+            "source_integration": {},
+        }
+        artifact = ing.FetchArtifact(b"html", url, "canarias_details/x.html", "2026-11-20T10:00:00Z", 0, False, False, False, None)
+        ce.apply_detail(rec, detail, artifact, ing)
+        deduped = ing.dedupe([rec])
+        merged, _ = ing.merge_cross_source_duplicates(deduped)
+        index = sp.SiteIndex(merged, "2026-11-27T18:38:35Z")
+        self.assertEqual(index.price_stats["unconditional"]["count"], 0)
+        _, _, page, _ = sp.route(index, "/calculadora-coste-recarga/")
+        self.assertNotIn('value="0.22"', page)
+        self.assertIn('value=""', page)
+        self.assertIn("Sin tarifa general", page)
+
+    def test_r1_p1_6_currency_unit_sign_and_inequality_validation(self) -> None:
+        # Non-EUR OCPI currency (USD 0.84) must be rejected by mapareve_energy_prices
+        usd_connector = {
+            "id": "conn-usd",
+            "standard": "IEC_62196_T2_COMBO",
+            "max_electric_power": 50000,
+            "tariffs": [{
+                "tariff": {
+                    "id": "t-usd",
+                    "currency": "USD",
+                    "elements": [{"price_components": [{"type": "ENERGY", "price": 0.84}]}],
+                }
+            }],
+        }
+        self.assertEqual(ing.mapareve_energy_prices(usd_connector), [])
+
+        # Text price parser validation
+        for bad in ("-0.39 €/kWh", "$0.45/kWh", "USD 0.45/kWh", "0.35 €/kW", ">5.00 €/kWh", "<=0.25 €/kWh", "14,4kw", "22,0 kWp"):
+            self.assertIsNone(ing.price_from_text(bad), f"Expected None for {bad!r}")
+        for good, expected in (("0,19 €/kWp", 0.19), ("0,07€/kWp", 0.07), ("0,39 €/kWh", 0.39), ("EUR 0.45/kW h", 0.45)):
+            self.assertAlmostEqual(ing.price_from_text(good), expected, msg=f"Failed for {good!r}")
+
+        # Defensive rejection in seo_pages for already-ingested bad records
+        bad_records = [
+            {**station("b_usd", price=0.84, sources=("MapaREVE public OCPI snapshot",)), "currency": "USD"},
+            {**station("b_neg", price=0.39, sources=("OpenStreetMap public tags",)),
+             "charge_claim": {"source": "OpenStreetMap public tags", "summary": "-0.39 €/kWh"}},
+            {**station("b_dlr", price=0.45, sources=("OpenStreetMap public tags",)),
+             "charge_claim": {"source": "OpenStreetMap public tags", "summary": "$0.45/kWh"}},
+            {**station("b_kw", price=0.35, sources=("OpenStreetMap public tags",)),
+             "charge_claim": {"source": "OpenStreetMap public tags", "summary": "0.35 €/kW"}},
+            {**station("b_ineq", price=5.00, sources=("OpenStreetMap public tags",)),
+             "charge_claim": {"source": "OpenStreetMap public tags", "summary": ">5.00 €/kWh"}},
+        ]
+        good_rec = station("g1", price=0.39, sources=("MapaREVE public OCPI snapshot",))
+        index = sp.SiteIndex(bad_records + [good_rec], "2026-11-27T18:38:35Z")
+        self.assertEqual(index.price_stats["unconditional"]["count"], 1)
+        self.assertAlmostEqual(index.price_stats["unconditional"]["max_eur"], 0.39, places=4)
+
     def test_p2_competitor_claims_accurate_and_discloses_electromaps_data(self) -> None:
         index = sp.SiteIndex(city_rows(5), "2026-11-27T18:38:35Z")
         _, _, page, _ = sp.route(index, "/comparar/electromaps/")
