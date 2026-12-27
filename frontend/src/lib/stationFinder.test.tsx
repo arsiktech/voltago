@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { StationCard } from '../components/StationCard'
+import { StationConditions } from '../components/StationConditions'
 import type { Station } from '../types'
 import { DEFAULT_FILTERS, chooseChargersData, passesFilters, sortNearbyBySafetyAndDistance } from './format'
 import { mapPinPreview, stationPrice } from './stationPresentation'
@@ -20,6 +21,20 @@ describe('finder price evidence', () => {
     expect(stationPrice(night).value).toBe('€0.36 /kWh')
     expect(mapPinPreview(night)?.price).toBe('€0.36')
     expect(mapPinPreview({ ...night, current_price_min: null })).toBeNull()
+  })
+
+  it.each([[0.22, 0.25], [0, 0]])('keeps a %s rate with unpublished hours out of current prices', (price, cap) => {
+    const label = `Cheap window ${price === 0 ? 'Free' : '€0.22/kWh'} · hours not published`
+    const offer = row({ id: 'offer', reliability: 'official', lat: 40.036, price_min: price, is_free: price === 0,
+      current_price_min: null, pricing: [{ hours_unpublished: true }],
+      price_window_status: { label, is_currently_within_standard: false } })
+    const active = row({ id: 'active', reliability: 'official', lat: 40.0027, price_min: 0.25 })
+    const ranked = sortNearbyBySafetyAndDistance([offer, active], { lat: 40, lon: -3 })
+    expect(ranked.map(s => [s.id, s.distance_km])).toEqual([['active', 0.3], ['offer', 4]])
+    expect(passesFilters(offer, { ...DEFAULT_FILTERS, maxPrice: cap }, '')).toBe(false)
+    expect(mapPinPreview(offer)).toBeNull()
+    expect(stationPrice(offer).value).toBe('Unknown')
+    expect(renderToStaticMarkup(<StationConditions st={offer} />)).toContain(`Price window, not active now: ${label}`)
   })
 
   it('uses the same paid tariff for the card, filter and pin when a flag conflicts', () => {

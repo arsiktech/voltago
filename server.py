@@ -1257,7 +1257,7 @@ def recommendation_score(item: Dict[str, Any]) -> float:
 def finder_price(item: Dict[str, Any]) -> Optional[float]:
     """Compare reported energy prices without promoting them to verified tariffs."""
     status = item.get("price_window_status") or {}
-    if any(w.get("valid_from") or w.get("valid_until") or w.get("days")
+    if any(w.get("valid_from") or w.get("valid_until") or w.get("days") or w.get("hours_unpublished")
            for w in item.get("pricing") or [] if isinstance(w, dict)):
         if item.get("cache_stale"):
             return None

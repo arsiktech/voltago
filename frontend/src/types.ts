@@ -189,6 +189,7 @@ export interface PricingWindow {
   valid_from?: string | null
   valid_until?: string | null
   days?: string | string[] | null
+  hours_unpublished?: boolean
   source?: string
   human?: string | null
   label?: string

@@ -44,3 +44,21 @@ class FinderTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in free["leads"]], ["reported"])
         self.assertEqual([s["id"] for s in broad["leads"]], ["reported", "night"])
         self.assertEqual(scheduled["price_min"], 0)
+
+    def test_unpublished_hours_exclude_paid_and_free_offers_from_current_prices(self):
+        verified = {"price_verified": True}
+        active = station("active", 0.25, 0.3, verification=verified)
+        for price, cap in ((0.22, 0.25), (0, 0)):
+            with self.subTest(price=price):
+                offer = station("offer", price, 4.0, verification=verified,
+                                pricing=[{"price": price, "hours_unpublished": True}])
+                server.attach_pricing_summary(offer)
+                compact = server.compact_station_for_ui(offer)
+                self.assertIsNone(server.finder_price(compact))
+                self.assertEqual(sorted([compact, active], key=server.nearby_sort_key), [active, compact])
+                with patch.object(server, "overview_candidates", return_value=([offer, active], 2)):
+                    _, capped = server.overview_response({}, cap, False)
+                self.assertEqual([s["id"] for s in capped["leads"]], ["active"] if cap else [])
+                if price == 0:
+                    free = server.apply_free_only_filter({"leads": [compact, station("free", 0)]})
+                    self.assertEqual([s["id"] for s in free["leads"]], ["free"])

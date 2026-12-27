@@ -31,7 +31,7 @@ export function evidenceEuro(value: number): string {
 export function finderPrice(st: Station): number | null {
   const status = st.price_window_status
   let amount = st.price_min ?? (st.is_free === true ? 0 : null)
-  if (st.pricing?.some(w => w.valid_from || w.valid_until || w.days)) {
+  if (st.pricing?.some(w => w.valid_from || w.valid_until || w.days || w.hours_unpublished)) {
     if (st.cache_stale) return null
     if (st.current_price_min !== undefined) amount = st.current_price_min
     else if (status?.current_price_min !== undefined) amount = status.current_price_min
@@ -786,12 +786,12 @@ export function statusTrustSummary(args: {
 
 /**
  * Time-of-use tariff info — only when the station has GENUINE time-bound pricing
- * (a window with valid_from/valid_until/days). A flat always-on price returns null:
+ * (including windows with unpublished hours). A flat always-on price returns null:
  * showing a clock chip for it would imply a schedule that doesn't exist.
  */
 export function tariffWindow(st: Station): TariffWindowInfo | null {
   const windows = st.pricing || []
-  const timeBound = windows.some((w) => w.valid_from || w.valid_until || w.days)
+  const timeBound = windows.some((w) => w.valid_from || w.valid_until || w.days || w.hours_unpublished)
   if (!timeBound) return null
   const status = st.price_window_status
   const label = status?.label || st.price_label
