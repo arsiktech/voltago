@@ -154,29 +154,21 @@ def _value_token_pattern(value: float) -> str:
     return rf"(?<![0-9]){re.escape(trimmed)}(?:[,.]0+)?(?![0-9])"
 
 
-def _looks_like_invalid_price_text(record: Dict[str, Any], value: float) -> bool:
-    """Reject already-ingested prices backed by power notes, non-EUR currencies, negative signs, inequalities, or bare /kW."""
-    texts: List[str] = []
-    for text in (record.get("free_condition"), (record.get("charge_claim") or {}).get("summary")):
-        if isinstance(text, str) and text.strip():
-            texts.append(text)
-    raw = record.get("raw")
-    if isinstance(raw, dict):
-        tags = raw.get("tags")
-        if isinstance(tags, dict):
-            for key in ("charge", "fee:conditional", "payment:app", "description", "note"):
-                val = tags.get(key)
-                if isinstance(val, str) and val.strip():
-                    texts.append(val)
-    for src in record.get("sources") or []:
-        if isinstance(src, dict) and isinstance(src.get("evidence"), str) and src["evidence"].strip():
-            texts.append(src["evidence"])
-    if not texts:
-        return False
-    combined = " ".join(texts)
-    num_pat = _value_token_pattern(value)
-    # Reject explicit negative sign, inequality, or non-EUR currency right before this number.
-    if re.search(rf"(?:[<>]=?|-|\$|£|¥|\b(?:usd|gbp|chf)\b)\s*(?:€|\beur\b)?\s*{num_pat}", combined, re.I):
+def _text_rejects_price_value(combined: str, num_pat: str) -> bool:
+    """Return True if text indicates a numeric token is not a valid EUR/kWh energy price."""
+    # Reject explicit negative sign (ASCII or Unicode minus), inequality (<, >, <=, >=, ≤, ≥), or non-EUR prefix.
+    if re.search(
+        rf"(?:[<>≤≥]=?|[-−]|\$|£|¥|\b(?:usd|gbp|chf|cad|aud|sek|nok|dkk|pln|czk)\b)\s*(?:€|\beur\b)?\s*{num_pat}",
+        combined,
+        re.I,
+    ):
+        return True
+    # Reject trailing non-EUR currency after the number or after /kWh (e.g. "0.45/kWh USD", "0.45 USD/kWh", "0.45/kWh $").
+    if re.search(
+        rf"{num_pat}\s*(?:/\s*(?:kw\s*h|kwp)\b\s*)?(?:\(\s*)?(?:\$|£|¥|\b(?:usd|gbp|chf|cad|aud|sek|nok|dkk|pln|czk)\b)",
+        combined,
+        re.I,
+    ):
         return True
     # Valid EUR energy tariff for this number (including València's explicit "€/kWp" and "EUR .../kW h").
     if re.search(
@@ -189,6 +181,38 @@ def _looks_like_invalid_price_text(record: Dict[str, Any], value: float) -> bool
     if re.search(rf"{num_pat}\s*(?:(?:€|\beur\b)\s*/\s*kw\b(?!\s*[hp])|kwp?\b(?!\s*h))", combined, re.I):
         return True
     if re.search(rf"(?:€|\beur\b)\s*{num_pat}\s*/\s*kw\b(?!\s*[hp])", combined, re.I):
+        return True
+    return False
+
+
+def _looks_like_invalid_price_text(record: Dict[str, Any], value: float) -> bool:
+    """Reject already-ingested prices backed by power notes, non-EUR currencies, negative signs, inequalities, or bare /kW."""
+    raw_texts: List[str] = []
+    raw = record.get("raw")
+    if isinstance(raw, dict):
+        # source_osm() stores OSM tags flat in raw={**tags, ...}; also inspect nested raw["tags"] if present.
+        for container in (raw, raw.get("tags")):
+            if not isinstance(container, dict):
+                continue
+            for key in ("charge", "fee:conditional", "payment:app", "description", "note"):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_texts.append(val)
+    fallback_texts: List[str] = []
+    for text in (record.get("free_condition"), (record.get("charge_claim") or {}).get("summary")):
+        if isinstance(text, str) and text.strip():
+            fallback_texts.append(text)
+    for src in record.get("sources") or []:
+        if isinstance(src, dict) and isinstance(src.get("evidence"), str) and src["evidence"].strip():
+            fallback_texts.append(src["evidence"])
+    if not raw_texts and not fallback_texts:
+        return False
+    num_pat = _value_token_pattern(value)
+    # Check raw tag fields independently first so a synthesized free_condition
+    # ("OpenStreetMap charge tag lists €3.70/kWh") cannot override a raw power/currency tag.
+    if raw_texts and _text_rejects_price_value(" ".join(raw_texts), num_pat):
+        return True
+    if fallback_texts and _text_rejects_price_value(" ".join(fallback_texts), num_pat):
         return True
     return False
 
@@ -255,61 +279,70 @@ def _station_price_bounds(record: Dict[str, Any]) -> Tuple[Optional[float], Opti
         if c_rej:
             rejected_any = True
 
-    if not record.get("is_free") or candidates:
-        for key in ("price_min", "price_max"):
-            val = _finite_positive(record.get(key))
-            if val is not None:
-                candidates.append(val)
-        for key in ("price_min", "price_max"):
-            val = _finite_positive(claim.get(key))
-            if val is not None:
-                candidates.append(val)
-        for raw_price in record.get("energy_prices") or []:
-            val = _finite_positive(raw_price)
-            if val is not None:
-                candidates.append(val)
-        for entry in record.get("pricing") or []:
-            if not isinstance(entry, dict):
-                continue
-            if _is_non_eur_currency(entry.get("currency")):
-                rejected_any = True
-                continue
-            unit = str(entry.get("unit") or "kwh").strip().lower()
-            if unit and unit != "kwh":
-                continue
-            for key in ("price", "price_kwh", "eur_per_kwh"):
-                val = _finite_positive(entry.get(key))
+    # Always inspect top-level / preserved tariff fields too (including mixed free-AC + paid-DC
+    # stations after official hardware replacement where is_free=True and DGT connectors lack prices);
+    # _finite_positive() already ignores 0.0 so genuinely free stations yield no paid bounds.
+    for key in ("price_min", "price_max"):
+        val = _finite_positive(record.get(key))
+        if val is not None:
+            candidates.append(val)
+    for key in ("price_min", "price_max"):
+        val = _finite_positive(claim.get(key))
+        if val is not None:
+            candidates.append(val)
+    for raw_price in record.get("energy_prices") or []:
+        val = _finite_positive(raw_price)
+        if val is not None:
+            candidates.append(val)
+    by_current = record.get("energy_prices_by_current")
+    if isinstance(by_current, dict):
+        for cur in ("ac", "dc"):
+            for raw_price in by_current.get(cur) or []:
+                val = _finite_positive(raw_price)
                 if val is not None:
                     candidates.append(val)
-        tariff_details = record.get("tariff_details")
-        if isinstance(tariff_details, dict):
-            if _is_non_eur_currency(tariff_details.get("currency")):
-                rejected_any = True
-            else:
-                val = _finite_positive(tariff_details.get("energy_eur_per_kwh"))
+    for entry in record.get("pricing") or []:
+        if not isinstance(entry, dict):
+            continue
+        if _is_non_eur_currency(entry.get("currency")):
+            rejected_any = True
+            continue
+        unit = str(entry.get("unit") or "kwh").strip().lower()
+        if unit and unit != "kwh":
+            continue
+        for key in ("price", "price_kwh", "eur_per_kwh"):
+            val = _finite_positive(entry.get(key))
+            if val is not None:
+                candidates.append(val)
+    tariff_details = record.get("tariff_details")
+    if isinstance(tariff_details, dict):
+        if _is_non_eur_currency(tariff_details.get("currency")):
+            rejected_any = True
+        else:
+            val = _finite_positive(tariff_details.get("energy_eur_per_kwh"))
+            if val is not None:
+                candidates.append(val)
+            for comp in tariff_details.get("components") or []:
+                if not isinstance(comp, dict) or str(comp.get("type") or "").upper() != "ENERGY":
+                    continue
+                if _is_non_eur_currency(comp.get("currency")):
+                    rejected_any = True
+                    continue
+                unit = str(comp.get("unit") or "kwh").strip().lower()
+                if unit and unit != "kwh":
+                    continue
+                val = _finite_positive(comp.get("price"))
                 if val is not None:
                     candidates.append(val)
-                for comp in tariff_details.get("components") or []:
-                    if not isinstance(comp, dict) or str(comp.get("type") or "").upper() != "ENERGY":
-                        continue
-                    if _is_non_eur_currency(comp.get("currency")):
-                        rejected_any = True
-                        continue
-                    unit = str(comp.get("unit") or "kwh").strip().lower()
-                    if unit and unit != "kwh":
-                        continue
-                    val = _finite_positive(comp.get("price"))
-                    if val is not None:
-                        candidates.append(val)
-        raw = record.get("raw")
-        if isinstance(raw, dict):
-            if _is_non_eur_currency(raw.get("currency")):
-                rejected_any = True
-            else:
-                for raw_price in raw.get("energy_prices") or []:
-                    val = _finite_positive(raw_price)
-                    if val is not None:
-                        candidates.append(val)
+    raw = record.get("raw")
+    if isinstance(raw, dict):
+        if _is_non_eur_currency(raw.get("currency")):
+            rejected_any = True
+        else:
+            for raw_price in raw.get("energy_prices") or []:
+                val = _finite_positive(raw_price)
+                if val is not None:
+                    candidates.append(val)
 
     if not candidates:
         return None, None, rejected_any
@@ -521,7 +554,8 @@ class SiteIndex:
                     uncond_mins.append(price_lo)
                     uncond_maxs.append(price_hi)
 
-                # Attribute AC/DC presets strictly from per-connector tariffs when present;
+                # Attribute AC/DC presets strictly from per-connector tariffs when present,
+                # or preserved per-current tariffs after official hardware replacement (e.g. DGT DATEX II);
                 # fall back to station-level tariff ONLY for purely AC or purely DC stations.
                 conn_ac: List[float] = []
                 conn_dc: List[float] = []
@@ -538,6 +572,22 @@ class SiteIndex:
                         conn_ac.extend(c_prices)
                     elif c_cur == "dc":
                         conn_dc.extend(c_prices)
+                if not has_connector_prices:
+                    by_current = record.get("energy_prices_by_current")
+                    if isinstance(by_current, dict) and any(
+                        isinstance(by_current.get(cur), list) and by_current.get(cur)
+                        for cur in ("ac", "dc")
+                    ):
+                        has_connector_prices = True
+                        for cur, target in (("ac", conn_ac), ("dc", conn_dc)):
+                            for raw_val in by_current.get(cur) or []:
+                                val = _finite_positive(raw_val)
+                                if (
+                                    val is not None
+                                    and val <= MAX_PLAUSIBLE_EUR_PER_KWH
+                                    and not _looks_like_invalid_price_text(record, val)
+                                ):
+                                    target.append(val)
                 if has_connector_prices:
                     if conn_ac:
                         ac_mins.append(min(conn_ac))

@@ -614,6 +614,228 @@ class SeoPagesTests(unittest.TestCase):
         self.assertEqual(index.price_stats["unconditional"]["count"], 1)
         self.assertAlmostEqual(index.price_stats["unconditional"]["max_eur"], 0.39, places=4)
 
+    def test_r3_p1_1_datex2_dgt_merge_preserves_paid_dc_with_free_ac_and_avoids_dc_min_misattribution(self) -> None:
+        import io
+
+        def datex2_site(site_id: str, lat: float, lon: float, connector_xml: str) -> str:
+            return f"""<?xml version="1.0" encoding="UTF-8"?>
+<d2:payload xmlns:d2="http://datex2.eu/schema/3/d2Payload" xsi:type="egi:EnergyInfrastructureTablePublication"
+ lang="es" modelBaseVersion="3" xmlns:com="http://datex2.eu/schema/3/common"
+ xmlns:loc="http://datex2.eu/schema/3/locationReferencing" xmlns:egi="http://datex2.eu/schema/3/energyInfrastructure"
+ xmlns:fac="http://datex2.eu/schema/3/facilities" xmlns:locx="http://datex2.eu/schema/3/locationExtension"
+ xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <com:publicationTime>2026-11-20T10:00:00Z</com:publicationTime>
+  <egi:energyInfrastructureTable id="ELECTROLINERAS" version="20261120">
+    <egi:energyInfrastructureSite id="{site_id}" version="">
+      <fac:name><com:values><com:value lang="es">Estación Mixta {site_id}</com:value></com:values></fac:name>
+      <fac:lastUpdated>2026-11-20T09:00:00Z</fac:lastUpdated>
+      <fac:locationReference xsi:type="loc:PointLocation">
+        <loc:_locationReferenceExtension><loc:facilityLocation><locx:address>
+          <locx:postcode>38001</locx:postcode>
+          <locx:addressLine order="1"><locx:type>generalTextLine</locx:type><locx:text>
+            <com:values><com:value lang="es">Dirección: Calle Principal 10</com:value></com:values>
+          </locx:text></locx:addressLine>
+          <locx:addressLine order="2"><locx:type>generalTextLine</locx:type><locx:text>
+            <com:values><com:value lang="es">Municipio: Santa Cruz de Tenerife</com:value></com:values>
+          </locx:text></locx:addressLine>
+        </locx:address></loc:facilityLocation></loc:_locationReferenceExtension>
+        <loc:coordinatesForDisplay>
+          <loc:latitude>{lat}</loc:latitude>
+          <loc:longitude>{lon}</loc:longitude>
+        </loc:coordinatesForDisplay>
+      </fac:locationReference>
+      <fac:operator xsi:type="fac:OrganisationSpecification" id="ES*TST" version="">
+        <fac:name><com:values><com:value lang="es">Operador Demo</com:value></com:values></fac:name>
+      </fac:operator>
+      <egi:typeOfSite>onstreet</egi:typeOfSite>
+      <egi:energyInfrastructureStation id="{site_id}_1" version="">
+        <egi:refillPoint xsi:type="egi:ElectricChargingPoint" id="RP1" version="">
+          <fac:name><com:values><com:value lang="es">ES*TST*{site_id}</com:value></com:values></fac:name>
+          {connector_xml}
+        </egi:refillPoint>
+      </egi:energyInfrastructureStation>
+    </egi:energyInfrastructureSite>
+  </egi:energyInfrastructureTable>
+</d2:payload>"""
+
+        ac_conn_xml = """<egi:connector>
+            <egi:connectorType>iec62196T2</egi:connectorType>
+            <egi:connectorFormat>socket</egi:connectorFormat>
+            <egi:maxPowerAtSocket>22000.0</egi:maxPowerAtSocket>
+          </egi:connector>"""
+        dc_conn_xml = """<egi:connector>
+            <egi:connectorType>iec62196T2COMBO</egi:connectorType>
+            <egi:connectorFormat>cable</egi:connectorFormat>
+            <egi:maxPowerAtSocket>50000.0</egi:maxPowerAtSocket>
+          </egi:connector>"""
+
+        def mapareve_mixed(loc_id: str, lat: float, lon: float, ac_price: float, dc_price: float) -> Dict[str, Any]:
+            page = {
+                "data": [{
+                    "id": loc_id,
+                    "name": f"Estación Mixta {loc_id}",
+                    "address": "Calle Principal 10, Santa Cruz de Tenerife",
+                    "postal_code": "38001",
+                    "status": "AVAILABLE",
+                    "coordinates": {"latitude": lat, "longitude": lon},
+                    "owner": {"name": "Operador Demo"},
+                    "evses": [
+                        {
+                            "evse_id": f"{loc_id}-AC",
+                            "status": "AVAILABLE",
+                            "connectors": [{
+                                "id": "c-ac",
+                                "standard": "IEC_62196_T2",
+                                "max_electric_power": 22000,
+                                "tariffs": [{"tariff": {"id": "t-ac", "currency": "EUR", "elements": [{"price_components": [{"type": "ENERGY", "price": ac_price}]}]}}],
+                            }],
+                        },
+                        {
+                            "evse_id": f"{loc_id}-DC",
+                            "status": "AVAILABLE",
+                            "connectors": [{
+                                "id": "c-dc",
+                                "standard": "IEC_62196_T2_COMBO",
+                                "max_electric_power": 50000,
+                                "tariffs": [{"tariff": {"id": "t-dc", "currency": "EUR", "elements": [{"price_components": [{"type": "ENERGY", "price": dc_price}]}]}}],
+                            }],
+                        },
+                    ],
+                }]
+            }
+            rows = ing.parse_mapareve_public_pages([page])
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
+        # Subtest A: Free AC (0.0) + Paid DC (0.38) merged with real DATEX II DGT (AC + DC hardware)
+        dgt_a = ing.nap_records_from_sites(
+            ing.parse_dgt_nap_feed(io.BytesIO(datex2_site("MIXFREE", 28.4682, -16.2546, ac_conn_xml + dc_conn_xml).encode("utf-8")), minimum_sites=1)
+        )[0]
+        mr_a = mapareve_mixed("MIXFREE", 28.4682, -16.2546, 0.0, 0.38)
+        for label, pipeline_rows in (
+            ("dedupe+merge", ing.merge_cross_source_duplicates(ing.dedupe([dgt_a, mr_a]))[0]),
+            ("cross-merge", ing.merge_cross_source_duplicates([dict(dgt_a), dict(mr_a)])[0]),
+        ):
+            with self.subTest(case="free-ac-paid-dc-dgt", stage=label):
+                self.assertEqual(len(pipeline_rows), 1)
+                idx = sp.SiteIndex(pipeline_rows, "2026-11-27T18:38:35Z")
+                self.assertEqual(idx.price_stats["unconditional"]["count"], 1)
+                self.assertAlmostEqual(idx.price_stats["unconditional"]["min_eur"], 0.38, places=4)
+                self.assertAlmostEqual(idx.price_stats["unconditional"]["max_eur"], 0.38, places=4)
+                self.assertEqual(idx.price_stats["unconditional_fast"]["count"], 1)
+                self.assertAlmostEqual(idx.price_stats["unconditional_fast"]["min_eur"], 0.38, places=4)
+                self.assertEqual(idx.price_stats["unconditional_ac"]["count"], 0)
+                _, _, page, _ = sp.route(idx, "/calculadora-coste-recarga/")
+                self.assertIn("19,00 €", page)
+
+        # Subtest B: Paid AC (0.25) + Paid DC (0.38) merged with real DATEX II DGT listing ONLY DC hardware
+        dgt_b = ing.nap_records_from_sites(
+            ing.parse_dgt_nap_feed(io.BytesIO(datex2_site("DCONLY", 28.4700, -16.2600, dc_conn_xml).encode("utf-8")), minimum_sites=1)
+        )[0]
+        mr_b = mapareve_mixed("DCONLY", 28.4700, -16.2600, 0.25, 0.38)
+        for label, pipeline_rows in (
+            ("dedupe+merge", ing.merge_cross_source_duplicates(ing.dedupe([dgt_b, mr_b]))[0]),
+            ("cross-merge", ing.merge_cross_source_duplicates([dict(dgt_b), dict(mr_b)])[0]),
+        ):
+            with self.subTest(case="paid-ac-dc-dgt-dconly", stage=label):
+                self.assertEqual(len(pipeline_rows), 1)
+                idx = sp.SiteIndex(pipeline_rows, "2026-11-27T18:38:35Z")
+                self.assertEqual(idx.price_stats["unconditional_fast"]["count"], 1)
+                self.assertAlmostEqual(idx.price_stats["unconditional_fast"]["min_eur"], 0.38, places=4)
+                self.assertAlmostEqual(idx.price_stats["unconditional_fast"]["max_eur"], 0.38, places=4)
+                self.assertEqual(idx.price_stats["unconditional_ac"]["count"], 1)
+                self.assertAlmostEqual(idx.price_stats["unconditional_ac"]["min_eur"], 0.25, places=4)
+
+        # Subtest C: Paid AC (0.25) + Paid DC (0.38) merged with real DATEX II DGT listing BOTH AC + DC hardware
+        dgt_c = ing.nap_records_from_sites(
+            ing.parse_dgt_nap_feed(io.BytesIO(datex2_site("BOTH", 28.4720, -16.2620, ac_conn_xml + dc_conn_xml).encode("utf-8")), minimum_sites=1)
+        )[0]
+        mr_c = mapareve_mixed("BOTH", 28.4720, -16.2620, 0.25, 0.38)
+        merged_c, _ = ing.merge_cross_source_duplicates(ing.dedupe([dgt_c, mr_c]))
+        idx_c = sp.SiteIndex(merged_c, "2026-11-27T18:38:35Z")
+        self.assertEqual(idx_c.price_stats["unconditional_ac"]["count"], 1)
+        self.assertAlmostEqual(idx_c.price_stats["unconditional_ac"]["median_eur"], 0.25, places=4)
+        self.assertEqual(idx_c.price_stats["unconditional_fast"]["count"], 1)
+        self.assertAlmostEqual(idx_c.price_stats["unconditional_fast"]["median_eur"], 0.38, places=4)
+
+    def test_r3_p1_2_osm_adapter_flat_raw_unicode_inequality_minus_and_trailing_usd(self) -> None:
+        # 1. Direct text parser: Unicode ≤, ≥, − (U+2212) and trailing USD / $ / GBP
+        for bad in (
+            "≤0.25 €/kWh",
+            "≤ 0,25 €/kWh",
+            "≥5.00 €/kWh",
+            "−0.39 €/kWh",
+            "− 0,39 €/kWh",
+            "€−0.39/kWh",
+            "0.45/kWh USD",
+            "0.45 /kWh USD",
+            "0.45/kWh $",
+            "0.45/kWh (USD)",
+            "0.45 USD/kWh",
+            "0.45 $/kWh",
+            "0.45/kWh GBP",
+        ):
+            self.assertIsNone(ing.price_from_text(bad), f"Expected None for {bad!r}")
+
+        # 2. Real source_osm() adapter end-to-end with flat raw tags
+        osm_elements = [
+            ({"type": "node", "id": 101, "lat": 39.470, "lon": -0.376,
+              "tags": {"amenity": "charging_station", "name": "Rubi Power", "socket:type2": "2", "note": "14,4kw"}}, None),
+            ({"type": "node", "id": 102, "lat": 39.471, "lon": -0.376,
+              "tags": {"amenity": "charging_station", "name": "Unicode LE", "socket:type2": "2", "charge": "≤0.25 €/kWh"}}, None),
+            ({"type": "node", "id": 103, "lat": 39.472, "lon": -0.376,
+              "tags": {"amenity": "charging_station", "name": "Unicode Minus", "socket:type2": "2", "charge": "−0.39 €/kWh"}}, None),
+            ({"type": "node", "id": 104, "lat": 39.473, "lon": -0.376,
+              "tags": {"amenity": "charging_station", "name": "Trailing USD", "socket:type2": "2", "charge": "0.45/kWh USD"}}, None),
+            ({"type": "node", "id": 105, "lat": 39.474, "lon": -0.376,
+              "tags": {"amenity": "charging_station", "name": "Valid EUR", "socket:type2": "2", "charge": "0,39 €/kWh", "note": "22 kW"}}, None),
+        ]
+        osm_records: List[Dict[str, Any]] = []
+        with patch.object(ing, "spain_tiles", return_value=[(39.4, -0.4, 39.5, -0.3)]), \
+             patch.object(ing, "osm_fetch_box", return_value=(osm_elements, [])):
+            ing.source_osm(osm_records)
+        by_name = {r["name"]: r for r in osm_records}
+        self.assertIsNone(by_name["Rubi Power"]["price_min"])
+        self.assertIsNone(by_name["Unicode LE"]["price_min"])
+        self.assertIsNone(by_name["Unicode Minus"]["price_min"])
+        self.assertIsNone(by_name["Trailing USD"]["price_min"])
+        self.assertAlmostEqual(by_name["Valid EUR"]["price_min"], 0.39, places=4)
+        # Confirm real source_osm emits tags flat in raw (not raw.tags)
+        self.assertEqual(by_name["Valid EUR"]["raw"].get("charge"), "0,39 €/kWh")
+        self.assertNotIn("tags", by_name["Valid EUR"]["raw"])
+
+        # 3. Defensive seo_pages rejection on already-ingested OSM rows with REAL flat raw={**tags}
+        #    and synthesized source_osm free_condition ("OpenStreetMap charge tag lists €.../kWh")
+        def flat_osm_row(sid: str, price: float, raw_tags: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                **station(sid, price=price, sources=("OpenStreetMap public tags",)),
+                "free_condition": f"OpenStreetMap charge tag lists €{price:.2f}/kWh",
+                "charge_claim": {
+                    "source": "OpenStreetMap public tags",
+                    "price_min": price,
+                    "summary": f"OpenStreetMap charge tag lists €{price:.2f}/kWh",
+                },
+                "raw": {**raw_tags, "osm_type": "node", "osm_id": 900},
+                "sources": [{"name": "OpenStreetMap public tags", "url": f"https://www.openstreetmap.org/node/{sid}",
+                             "evidence": f"OSM charge={raw_tags.get('charge')}; sockets=Type 2"}],
+            }
+
+        stale_bad_osm = [
+            flat_osm_row("flat_kw", 3.7, {"note": "3,7kw"}),
+            flat_osm_row("flat_ambig_kw", 0.35, {"charge": "0.35 €/kW"}),
+            flat_osm_row("flat_le", 0.25, {"charge": "≤0.25 €/kWh"}),
+            flat_osm_row("flat_minus", 0.39, {"charge": "−0.39 €/kWh"}),
+            flat_osm_row("flat_usd_trail", 0.45, {"charge": "0.45/kWh USD"}),
+            flat_osm_row("flat_usd_mid", 0.45, {"charge": "0.45 USD/kWh"}),
+            flat_osm_row("flat_dlr_trail", 0.45, {"charge": "0.45/kWh $"}),
+        ]
+        valid_flat_osm = flat_osm_row("flat_ok", 0.39, {"charge": "0,39 €/kWh", "note": "22 kW"})
+        idx = sp.SiteIndex(stale_bad_osm + [valid_flat_osm], "2026-11-27T18:38:35Z")
+        self.assertEqual(idx.price_stats["unconditional"]["count"], 1)
+        self.assertAlmostEqual(idx.price_stats["unconditional"]["min_eur"], 0.39, places=4)
+        self.assertAlmostEqual(idx.price_stats["unconditional"]["max_eur"], 0.39, places=4)
+        self.assertEqual(idx.price_stats["excluded_outlier_count"], len(stale_bad_osm))
+
     def test_p2_competitor_claims_accurate_and_discloses_electromaps_data(self) -> None:
         index = sp.SiteIndex(city_rows(5), "2026-11-27T18:38:35Z")
         _, _, page, _ = sp.route(index, "/comparar/electromaps/")

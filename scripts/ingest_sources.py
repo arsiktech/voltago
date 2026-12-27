@@ -612,10 +612,12 @@ def price_from_text(text: str) -> Optional[float]:
         r")",
         re.I,
     )
-    bad_prefix = re.compile(r"(?:[<>]=?|-|\$|£|¥|\b(?:usd|gbp|chf|cad|aud|sek|nok|dkk|pln|czk)\b)\s*$", re.I)
+    bad_prefix = re.compile(r"(?:[<>≤≥]=?|[-−]|\$|£|¥|\b(?:usd|gbp|chf|cad|aud|sek|nok|dkk|pln|czk)\b)\s*$", re.I)
+    bad_suffix = re.compile(r"^\s*(?:\(\s*)?(?:\$|£|¥|\b(?:usd|gbp|chf|cad|aud|sek|nok|dkk|pln|czk)\b)", re.I)
     for m in pattern.finditer(text):
-        prefix = text[max(0, m.start() - 12):m.start()]
-        if bad_prefix.search(prefix):
+        prefix = text[max(0, m.start() - 16):m.start()]
+        suffix = text[m.end():m.end() + 16]
+        if bad_prefix.search(prefix) or bad_suffix.search(suffix):
             continue
         val = fnum(m.group("n1") or m.group("n2"))
         if val is not None and val >= 0:
@@ -4133,6 +4135,65 @@ def loose_lidl_locator_match(records: List[Dict[str, Any]], official: Dict[str, 
     return len(nearby_same_postcode) == 1
 
 
+_CONNECTOR_DC_RE = re.compile(r"\b(?:ccs\s*2?|combo|chademo|dc|gb/t\s*dc|nacs|supercharger)\b|t2_combo", re.I)
+_CONNECTOR_AC_RE = re.compile(r"\b(?:type\s*[12]|j1772|schuko|wall\s*outlet|mennekes|cee|gb/t\s*ac|ac)\b", re.I)
+
+
+def _connector_current_kind(conn: Dict[str, Any]) -> Optional[str]:
+    tokens = [
+        str(conn.get(key)).strip()
+        for key in ("type", "label", "current", "power_type")
+        if isinstance(conn.get(key), str) and str(conn.get(key)).strip()
+    ]
+    conn_raw = conn.get("raw")
+    if isinstance(conn_raw, dict) and isinstance(conn_raw.get("standard"), str) and conn_raw["standard"].strip():
+        tokens.append(conn_raw["standard"].strip())
+    has_dc = any(_CONNECTOR_DC_RE.search(tok) for tok in tokens)
+    has_ac = any(_CONNECTOR_AC_RE.search(tok) and not _CONNECTOR_DC_RE.search(tok) for tok in tokens)
+    if has_dc and not has_ac:
+        return "dc"
+    if has_ac and not has_dc:
+        return "ac"
+    return None
+
+
+def _candidate_energy_prices_by_current(candidate: Dict[str, Any]) -> Dict[str, List[float]]:
+    """Preserve per-current (AC/DC) published energy tariffs so hardware replacement never misattributes them."""
+    buckets: Dict[str, Set[float]] = {"ac": set(), "dc": set()}
+    existing = candidate.get("energy_prices_by_current")
+    if isinstance(existing, dict):
+        for cur in ("ac", "dc"):
+            seq = existing.get(cur)
+            if isinstance(seq, list):
+                for raw_val in seq:
+                    num = fnum(raw_val)
+                    if num is not None and num >= 0:
+                        buckets[cur].add(round(num, 4))
+    for conn in candidate.get("connectors") or []:
+        if not isinstance(conn, dict):
+            continue
+        cur = _connector_current_kind(conn)
+        if cur is None:
+            continue
+        conn_currency = str(conn.get("currency") or "").strip().upper()
+        if conn_currency and conn_currency != "EUR":
+            continue
+        conn_raw = conn.get("raw") if isinstance(conn.get("raw"), dict) else {}
+        raw_currency = str(conn_raw.get("currency") or "").strip().upper()
+        if raw_currency and raw_currency != "EUR":
+            continue
+        for key in ("price_kwh", "energy_price"):
+            num = fnum(conn.get(key))
+            if num is not None and num >= 0:
+                buckets[cur].add(round(num, 4))
+        if isinstance(conn_raw.get("energy_prices"), list):
+            for raw_val in conn_raw["energy_prices"]:
+                num = fnum(raw_val)
+                if num is not None and num >= 0:
+                    buckets[cur].add(round(num, 4))
+    return {cur: sorted(vals) for cur, vals in buckets.items() if vals}
+
+
 def _candidate_energy_prices(candidate: Dict[str, Any]) -> List[float]:
     """Collect published per-kWh tariff bounds on a candidate so hardware replacement never drops max prices."""
     vals: List[float] = []
@@ -4202,6 +4263,9 @@ def charge_price_candidates(items: Iterable[Dict[str, Any]]) -> List[Dict[str, A
             if len(energy_prices) > 1 or (energy_prices and max(energy_prices) > price):
                 tariff["energy_prices"] = energy_prices
                 tariff["price_max"] = max(energy_prices)
+            energy_prices_by_current = _candidate_energy_prices_by_current(candidate)
+            if energy_prices_by_current:
+                tariff["energy_prices_by_current"] = energy_prices_by_current
             if candidate.get("pricing"):
                 tariff["pricing"] = list(candidate["pricing"])
             if candidate.get("tariff_details"):
@@ -4249,6 +4313,12 @@ def merge_charge_price(items: List[Dict[str, Any]], base: Dict[str, Any], *, pre
         base["energy_prices"] = list(chosen["energy_prices"])
     else:
         base.pop("energy_prices", None)
+    if chosen.get("energy_prices_by_current"):
+        base["energy_prices_by_current"] = {
+            cur: list(vals) for cur, vals in chosen["energy_prices_by_current"].items()
+        }
+    else:
+        base.pop("energy_prices_by_current", None)
     base["charge_claim"] = chosen["charge_claim"]
     base["free_condition"] = chosen["free_condition"]
     if chosen.get("pricing"):
