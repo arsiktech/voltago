@@ -1,5 +1,5 @@
 import type { Connector, Station } from '../types'
-import { availability, hasVerifiedPrice, isParkingRisk, powerText, priceText, priceUnit, privateAccess, sanePowerKw, tariffNotes, tariffWindow } from './format'
+import { availability, finderPrice, hasVerifiedPrice, isParkingRisk, powerText, priceText, priceUnit, privateAccess, sanePowerKw, tariffNotes, tariffWindow } from './format'
 
 export interface CardCaution {
   label: string
@@ -26,6 +26,14 @@ export function cardCautions(st: Station): CardCaution[] {
   return cautions
 }
 
+/** Keep the parking quote separate from the tariff, including when another caution wins. */
+export function parkingText(st: Station): string {
+  const parking = st.parking
+  const label = parking?.label?.trim() || (parking?.paid ? 'Paid parking' : isParkingRisk(st) ? 'Check restrictions' : '')
+  const cost = parking?.cost_hint?.trim() || st.parking_claim?.cost_hint?.trim()
+  return [...new Set([label, cost].filter(Boolean))].join(' · ') || 'Cost unknown'
+}
+
 /** Short hardware labels are not a claim about current per-port occupancy. */
 export function groupedConnectors(connectors: Connector[]): string[] {
   const groups = new Map<string, { label: string; power: string; count: number; known: boolean }>()
@@ -49,10 +57,8 @@ export function groupedConnectors(connectors: Connector[]): string[] {
 /** Map pins contain a verified price and at most a short power hint. */
 export function mapPinPreview(st: Station): { price: string; detail: string } | null {
   if (!hasVerifiedPrice(st)) return null
-  const price = st.is_free || st.price_min === 0 ? 'Free'
-    : st.price_min != null && Number.isFinite(st.price_min) && st.price_min >= 0 ? `€${st.price_min.toFixed(2)}` : null
-  if (!price) return null
-  return { price, detail: powerText(st.connector_summary?.max_power_kw ?? st.max_power_kw) }
+  if (finderPrice(st) === null) return null
+  return { price: priceText(st), detail: powerText(st.connector_summary?.max_power_kw ?? st.max_power_kw) }
 }
 
 /** Source contact and booking instructions are not a published tariff. */
@@ -68,7 +74,7 @@ function publishedTariffText(st: Station): string | null {
 export function stationPrice(st: Station): { label: string; value: string; notes: string[] } {
   const price = priceText(st)
   const value = price === '—'
-    ? publishedTariffText(st) || 'Unknown'
+    ? (tariffWindow(st)?.currentlyCheap === false ? null : publishedTariffText(st)) || 'Unknown'
     : [price, priceUnit(st)].filter(Boolean).join(' ')
   return {
     label: value !== 'Unknown' && !hasVerifiedPrice(st) ? 'Source price' : 'Charging price',

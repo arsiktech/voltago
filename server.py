@@ -1254,34 +1254,53 @@ def recommendation_score(item: Dict[str, Any]) -> float:
     return round(score, 2)
 
 
-def nearby_sort_key(item: Dict[str, Any]) -> Tuple[int, int, float, float, str]:
-    """Order located results by honesty first, then proximity inside that tier.
+def finder_price(item: Dict[str, Any]) -> Optional[float]:
+    """Compare reported energy prices without promoting them to verified tariffs."""
+    status = item.get("price_window_status") or {}
+    if any(w.get("valid_from") or w.get("valid_until") or w.get("days")
+           for w in item.get("pricing") or [] if isinstance(w, dict)):
+        if item.get("cache_stale"):
+            return None
+        if "current_price_min" in item or "current_price_min" in status:
+            current = safe_float(item.get("current_price_min", status.get("current_price_min")))
+            return current if current == 0 or station_currency(item) == "EUR" else None
+        if status.get("is_currently_within_standard") is False:
+            return None
+    if item.get("price_min") is None and item.get("is_free") is True:
+        return 0.0
+    return euro_price(item)
 
-    Live and lead rows are still returned in separate API arrays, but keeping source
-    honesty in the key makes the invariant explicit if the helper is reused. A nearby
-    check/verify row must never jump ahead of a farther route-ready live row; once two
-    rows have the same safety tier, literal distance from the requested origin wins.
-    Recommendation score is only a stable quality tie-break for equal distances.
-    """
-    source_tier = 1 if item.get("lead") else 0
-    decision = str((item.get("decision") or {}).get("level") or "")
+
+def nearby_sort_key(item: Dict[str, Any]) -> Tuple[int, float, int, float, float, str]:
+    """Safety, comparable energy cost, evidence, distance, quality and stable identity."""
+    decision = (item.get("decision") or {}).get("level")
+    reliability = str(item.get("reliability") or "").lower()
+    verification = item.get("verification") or {}
     if route_ready_now(item):
         safety_tier = 0
+    elif decision == "avoid":
+        safety_tier = 5
+    elif decision == "lead":
+        safety_tier = 4
+    elif not item.get("lead") and decision in ("check", "go") and not item.get("cache_stale") and (
+        verification.get("live_verified") is True and verification.get("level") in (None, "", "live")
+    ):
+        safety_tier = 1
+    elif item.get("lead") and not (verification.get("route_checked") or reliability.startswith("official")
+                                   or any(word in reliability for word in ("directory", "map", "locator"))):
+        safety_tier = 3
     else:
-        # A malformed/non-route-ready `go` is treated like `check`, never like a safe
-        # route-ready result. This keeps sorting fail-closed without rewriting evidence.
-        safety_tier = {
-            "go": 1,
-            "check": 1,
-            "verify": 2,
-            "lead": 3,
-            "avoid": 4,
-        }.get(decision, 5)
+        safety_tier = 2
+    price = finder_price(item)
+    cost = price if price is not None and math.isfinite(price) and price >= 0 else math.inf
+    unverified = int(verification.get("price_verified") is not True or bool(item.get("cache_stale")))
     distance = safe_float(item.get("distance_km"))
     distance_key = max(0.0, distance) if distance is not None else math.inf
     score = safe_float(item.get("recommendation_score")) or 0.0
-    stable_id = str(item.get("id") or item.get("name") or "")
-    return source_tier, safety_tier, distance_key, -score, stable_id
+    # Nearby results have always broken distance ties by ID. Without an origin,
+    # keep the provider's order for exact ties, including rows in a cached batch.
+    stable_id = str(item.get("id") or item.get("name") or "") if distance is not None else ""
+    return safety_tier, cost, unverified, distance_key, -score, stable_id
 
 
 def enforce_stale_cache_guard(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -4309,8 +4328,8 @@ def apply_free_only_filter(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Post-filter an /api/chargers payload to genuinely-free rows (both tiers)."""
     stations = payload.get("stations") or []
     leads = payload.get("leads") or []
-    kept_stations = [row for row in stations if free_row(row)]
-    kept_leads = [row for row in leads if free_row(row)]
+    kept_stations = [row for row in stations if finder_price(row) == 0]
+    kept_leads = [row for row in leads if finder_price(row) == 0]
     payload["stations"] = kept_stations
     payload["leads"] = kept_leads
     meta = payload.setdefault("meta", {})
@@ -4792,9 +4811,7 @@ def overview_response(params: Dict[str, List[str]], max_price: float, fast_only:
     origin = (user_lat, user_lon) if user_lat is not None and user_lon is not None and -90 <= user_lat <= 90 and -180 <= user_lon <= 180 else None
     candidates, candidate_count = overview_candidates(bbox, price_cap, fast_only, origin)
     for lead in candidates:
-        price = euro_price(lead)
-        if price is None and lead.get("is_free") is True:
-            price = 0.0
+        price = finder_price(lead)
         # 5.0 is the clients' broad-discovery sentinel. Explicit price limits
         # exclude unknown tariffs before ranking and the response-size cutoff.
         if price is None:
@@ -4814,7 +4831,7 @@ def overview_response(params: Dict[str, List[str]], max_price: float, fast_only:
         # before compacting/sorting (compact_station_for_ui copies fields as-is).
         lead["recommendation_score"] = recommendation_score(lead)
         out.append(compact_station_for_ui(lead) if compact else lead)
-    out.sort(key=nearby_sort_key if origin else lambda s: -(s.get("recommendation_score") or 0))
+    out.sort(key=nearby_sort_key)
     results_truncated = len(out) > 2500 or candidate_count > len(candidates)
     out = out[:2500]
     coverage = live_coverage_profile([], out)
@@ -5555,10 +5572,7 @@ def live_response(params: Dict[str, List[str]]) -> Tuple[int, Dict[str, Any]]:
         before_available_filter = len(stations)
         stations = [st for st in stations if route_ready_now(st)]
         dropped["available_filter"] += max(0, before_available_filter - len(stations))
-    if user_lat is not None and user_lon is not None:
-        stations.sort(key=nearby_sort_key)
-    else:
-        stations.sort(key=lambda s: -s.get("recommendation_score", 0))
+    stations.sort(key=nearby_sort_key)
     engine_record_stage(engine_stages, request_started, stage_started, "finish_stations", stations=len(stations), route_ready=sum(1 for st in stations if route_ready_now(st)))
 
     intel_meta = load_intelligence_meta()
@@ -5569,9 +5583,7 @@ def live_response(params: Dict[str, List[str]]) -> Tuple[int, Dict[str, Any]]:
                 lead["distance_km"] = round(haversine_km(user_lat, user_lon, lead["lat"], lead["lon"]), 2)
                 lead["drive_eta_min_est"] = max(2, round(lead["distance_km"] / 32 * 60))
                 lead["recommendation_score"] = recommendation_score(lead)
-            leads.sort(key=nearby_sort_key)
-        else:
-            leads.sort(key=lambda s: -s.get("recommendation_score", 0))
+        leads.sort(key=nearby_sort_key)
         payload["leads"] = leads
         engine_record_stage(engine_stages, request_started, stage_started, "finish_leads", leads=len(leads))
     else:

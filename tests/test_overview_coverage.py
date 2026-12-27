@@ -46,7 +46,7 @@ class OverviewCoverageTests(unittest.TestCase):
 
     def test_broad_overview_retains_unknown_price_locations(self):
         result = self.overview([lead("unknown"), lead("paid", 0.75)], 5.0)
-        self.assertEqual([row["id"] for row in result["leads"]], ["unknown", "paid"])
+        self.assertEqual([row["id"] for row in result["leads"]], ["paid", "unknown"])
 
     def test_free_flag_without_numeric_tariff_is_eligible(self):
         result = self.overview([lead("reported-free", is_free=True), lead("unknown")], 0)

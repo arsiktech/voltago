@@ -142,12 +142,15 @@ export function FilterRail({
       </div>
       {dirty && onReset && (
         <div className="flex items-center justify-between gap-3 pt-1 text-xs text-muted">
-          <span>{changedCount} {changedCount === 1 ? 'filter' : 'filters'} changed</span>
+          <span className={hiddenCount ? 'sr-only' : undefined}>{changedCount} {changedCount === 1 ? 'filter' : 'filters'} changed</span>
+          {hiddenCount > 0 && <span className="min-w-0">
+            {changed.map(({ key, label }) => key === 'leads' ? 'No leads' : label).join(' · ')}
+          </span>}
           <button
             type="button"
             aria-label="Clear all filters"
             onClick={onReset}
-            className="min-h-11 rounded-lg px-1 font-medium text-fg underline decoration-border-strong underline-offset-4 hover:decoration-fg"
+            className="min-h-11 shrink-0 rounded-lg px-1 font-medium text-fg underline decoration-border-strong underline-offset-4 hover:decoration-fg"
           >
             Clear filters
           </button>

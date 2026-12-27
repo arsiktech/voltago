@@ -27,18 +27,31 @@ export function evidenceEuro(value: number): string {
   return `€${value.toLocaleString('en-IE', { minimumFractionDigits: 2, maximumFractionDigits: 6, useGrouping: false })}`
 }
 
+/** A schedule's lowest rate may be hours away. Keep it in Details, not the current comparison. */
+export function finderPrice(st: Station): number | null {
+  const status = st.price_window_status
+  let amount = st.price_min ?? (st.is_free === true ? 0 : null)
+  if (st.pricing?.some(w => w.valid_from || w.valid_until || w.days)) {
+    if (st.cache_stale) return null
+    if (st.current_price_min !== undefined) amount = st.current_price_min
+    else if (status?.current_price_min !== undefined) amount = status.current_price_min
+    else if (status?.is_currently_within_standard === false) return null
+  }
+  if (!knownAmount(amount)) return null
+  return amount === 0 || (st.price_currency || 'EUR').toUpperCase() === 'EUR' ? amount : null
+}
+
 export function priceText(st: Station): string {
-  if (st.is_free) return 'Free'
-  const value = st.price_min
+  const value = finderPrice(st)
   if (value === 0) return 'Free'
-  if (knownAmount(value)) return `€${value.toFixed(2)}`
+  if (value !== null) return evidenceEuro(value)
   const hourly = st.tariff_details?.hour_eur
   return knownAmount(hourly) ? `€${hourly.toFixed(2)}` : '—'
 }
 
 export function priceUnit(st: Station): string {
-  if (st.is_free || st.price_min === 0) return ''
-  if (knownAmount(st.price_min)) return '/kWh'
+  const value = finderPrice(st)
+  if (value !== null) return value === 0 ? '' : '/kWh'
   return knownAmount(st.tariff_details?.hour_eur) ? '/hour' : ''
 }
 
@@ -86,7 +99,7 @@ export function sourcePageConnectors(st: Station): Connector[] {
 
 /** A numeric/free price is displayable as a map price only with explicit evidence. */
 export function hasVerifiedPrice(st: Station): boolean {
-  return st.verification?.price_verified === true
+  return st.cache_stale !== true && st.verification?.price_verified === true
 }
 
 function isPublicWebHostname(rawHostname: string): boolean {
@@ -328,7 +341,7 @@ export function ageText(iso?: string, minutes?: number | null): string {
     const t = Date.parse(iso)
     if (!Number.isNaN(t)) mins = (Date.now() - t) / 60000
   }
-  if (mins == null) return ''
+  if (mins == null || !Number.isFinite(mins) || mins < 0) return ''
   if (mins < 1) return 'just now'
   if (mins < 60) return `${Math.round(mins)} min ago`
   const h = mins / 60
@@ -360,9 +373,15 @@ export const DECISION_META: Record<DecisionLevel, { label: string; cls: string }
 
 export function decisionLevel(st: Station): DecisionLevel {
   const level = st.decision?.level
-  if (level && level in DECISION_META) return level
+  if (level && Object.hasOwn(DECISION_META, level)) return level
   if (!st.lead) return 'check'
   return 'verify'
+}
+
+/** Keep the source decision intact for the shared contract. Only actionable rows can display Go. */
+export function displayDecisionLevel(st: Station): DecisionLevel {
+  const level = decisionLevel(st)
+  return level === 'go' && !isRouteReady(st) ? (st.lead ? 'verify' : 'check') : level
 }
 
 export type SourceTier = 'live' | 'official' | 'directory' | 'community'
@@ -419,26 +438,31 @@ export function isMapLocationVerified(st: Station): boolean {
   return tier === 'official' && st.verification?.location_verified === true
 }
 
+export function hasLiveStatus(st: Station): boolean {
+  const level = st.verification?.level
+  return !st.lead && !st.cache_stale && st.verification?.live_verified === true &&
+    (!level || level === 'live')
+}
+
 /** True route-ready means a live row the backend says is actionable now. Leads never qualify. */
 export function isRouteReady(st: Station): boolean {
-  if (st.lead || st.cache_stale === true || decisionLevel(st) !== 'go') return false
-  if (st.verification?.live_verified !== true) return false
-
-  const verificationLevel = st.verification?.level
-  if (verificationLevel && verificationLevel !== 'live') return false
+  if (!hasLiveStatus(st) || st.decision?.level !== 'go') return false
 
   const available = st.connector_summary?.available ?? st.available
   if (available != null) return available > 0
   return (st.status || '').trim().toUpperCase() === 'AVAILABLE'
 }
 
-/**
- * Near-home ordering keeps Volta's fail-closed contract, then makes distance decisive.
- * A live Go-now row always wins; live Check-first rows come next; source-checked
- * official/directory backups follow, then paid and unpriced chargers. Within each
- * honesty tier, the nearest row wins.
- * The input array is never mutated so React Query's cached response stays untouched.
- */
+/** Match the server's safety tiers before comparing cost. A pin and list row share this priority. */
+export function finderTier(st: Station): number {
+  if (isRouteReady(st)) return 0
+  const decision = displayDecisionLevel(st)
+  if (decision === 'check' && hasLiveStatus(st)) return 1
+  if (decision === 'avoid') return 5
+  if (decision === 'lead') return 4
+  return sourceTier(st) === 'community' && !st.verification?.route_checked ? 3 : 2
+}
+
 export function sortNearbyBySafetyAndDistance(rows: Station[], origin: Coords | null): Station[] {
   if (!origin) return rows
 
@@ -452,20 +476,6 @@ export function sortNearbyBySafetyAndDistance(rows: Station[], origin: Coords | 
       Math.sin(dLat / 2) ** 2 +
       Math.cos(toRadians(origin.lat)) * Math.cos(toRadians(st.lat)) * Math.sin(dLon / 2) ** 2
     return earthRadiusKm * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
-  }
-
-  const tier = (st: Station): number => {
-    if (isRouteReady(st)) return 0
-    const decision = decisionLevel(st)
-    if (!st.lead && decision === 'check') return 1
-    if (decision === 'avoid') return 5
-    // Paid and unpriced chargers (backend `lead`) follow every free/cheap backup.
-    if (decision === 'lead') return 4
-    const source = sourceTier(st)
-    if (!st.lead || st.verification?.route_checked === true || source === 'official' || source === 'directory') {
-      return 2
-    }
-    return 3
   }
 
   return rows
@@ -483,8 +493,13 @@ export function sortNearbyBySafetyAndDistance(rows: Station[], origin: Coords | 
       }
     })
     .sort((a, b) => {
-      const tierDelta = tier(a.station) - tier(b.station)
+      const tierDelta = finderTier(a.station) - finderTier(b.station)
       if (tierDelta !== 0) return tierDelta
+      const aPrice = finderPrice(a.station) ?? Infinity
+      const bPrice = finderPrice(b.station) ?? Infinity
+      if (aPrice !== bPrice) return aPrice - bPrice
+      const evidence = Number(hasVerifiedPrice(b.station)) - Number(hasVerifiedPrice(a.station))
+      if (evidence) return evidence
 
       if (a.distance !== b.distance) return a.distance - b.distance
 
@@ -559,7 +574,7 @@ export function availability(st: Station): AvailabilityInfo {
   const busy = cs?.busy ?? null
   const out = cs?.out_of_service ?? null
   const unknown = cs?.unknown ?? null
-  const live = !st.lead && st.cache_stale !== true && st.verification?.live_verified !== false
+  const live = hasLiveStatus(st)
   const base = { live, available, busy, out, unknown, total, maxKw }
 
   if (!live) return { ...base, tone: 'muted', label: 'Not live' }
@@ -577,8 +592,8 @@ export function passesFilters(st: Station, filters: Filters, search: string): bo
   if (filters.maxPrice !== null) {
     // Unknown tariffs cannot satisfy a chosen cap. An explicit free claim remains
     // usable when the source has no numeric tariff; contradictory numeric prices win.
-    const price = st.price_min ?? (st.is_free ? 0 : null)
-    if (price === null || !Number.isFinite(price) || price < 0 || price > filters.maxPrice) return false
+    const price = finderPrice(st)
+    if (price === null || price > filters.maxPrice) return false
   }
 
   if (filters.tesla && st.tesla_ok === false) return false
@@ -668,9 +683,9 @@ export function chooseChargersData(args: {
     const useInventory = isPlaceholder || !live || (isError && !isFetching)
     return { data: useInventory ? instant : live, usingInstant: false, liveFailed: false }
   }
-  if (isError && !isFetching) {
-    // Live source unreachable: drop stale live rows, keep honest leads if we have them.
-    return { data: instant, usingInstant: false, liveFailed: true }
+  if (isError) {
+    // React Query retains the old successful payload throughout a retry.
+    return { data: instant, usingInstant: isFetching, liveFailed: !isFetching }
   }
   if (!live) {
     return instant
@@ -682,7 +697,9 @@ export function chooseChargersData(args: {
     const anyInView = rows.some((st) => inViewport(st, viewportBbox))
     if (!anyInView) return { data: instant, usingInstant: true, liveFailed: false }
   }
-  return { data: live, usingInstant: false, liveFailed: false }
+  // An upstream failure may arrive as HTTP 200 with usable directory results.
+  const failed = live.cache?.live_failed === true && !live.cache.fresh_live_authority
+  return { data: live, usingInstant: false, liveFailed: failed && !isFetching }
 }
 
 export interface TariffWindowInfo {
@@ -702,20 +719,15 @@ export function responseHasFreshLiveAuthority(response?: ChargersResponse): bool
   if (typeof response?.cache?.fresh_live_authority === 'boolean') {
     return response.cache.fresh_live_authority
   }
-  return Boolean(response?.stations?.some((station) => (
-    station.lead !== true &&
-    station.cache_stale !== true &&
-    station.verification?.live_verified === true
-  )))
+  return Boolean(response?.stations?.some(hasLiveStatus))
 }
 
 /** A successful HTTP response can still have no live authority after upstream failure/offline fallback. */
 export function responseHasNoLiveAuthority(response?: ChargersResponse): boolean {
   if (response?.cache?.live_supported === false || response?.meta?.coverage?.mode === 'directory') return true
-  if (response?.meta?.offline === true) return true
+  if (response?.meta?.offline === true || response?.cache?.offline === true) return true
   const fresh = responseHasFreshLiveAuthority(response)
-  if (response?.cache?.live_failed === true && !fresh) return true
-  return response?.cache?.stale === true && !fresh
+  return Boolean(response) && !fresh
 }
 
 /** Some rows are current while other source rows are explicitly stale. */
@@ -784,7 +796,7 @@ export function tariffWindow(st: Station): TariffWindowInfo | null {
   const status = st.price_window_status
   const label = status?.label || st.price_label
   if (!label) return null
-  return { label, currentlyCheap: status?.is_currently_within_standard !== false }
+  return { label, currentlyCheap: !st.cache_stale && status?.is_currently_within_standard === true }
 }
 
 /** Honest, readable city/province label — fixes ALL-CAPS source values (e.g. "BARCELONA"). */

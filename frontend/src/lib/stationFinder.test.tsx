@@ -1,0 +1,75 @@
+import { describe, expect, it } from 'vitest'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { StationCard } from '../components/StationCard'
+import type { Station } from '../types'
+import { DEFAULT_FILTERS, chooseChargersData, passesFilters, sortNearbyBySafetyAndDistance } from './format'
+import { mapPinPreview, stationPrice } from './stationPresentation'
+
+const row = (extra: Partial<Station>): Station => ({
+  id: 'bay', name: 'Bay', lat: 40, lon: -3, lead: true, price_min: 0,
+  verification: { price_verified: true }, ...extra,
+})
+const free = { ...DEFAULT_FILTERS, maxPrice: 0 }
+
+describe('finder price evidence', () => {
+  it('uses the active rate consistently and never spends a future free window', () => {
+    const night = row({ is_free: true, current_price_min: 0.36,
+      pricing: [{ price: 0, valid_from: '22:00', valid_until: '06:00' }],
+      price_window_status: { label: 'Free after 22:00', is_currently_within_standard: false } })
+    expect(passesFilters(night, free, '')).toBe(false)
+    expect(stationPrice(night).value).toBe('€0.36 /kWh')
+    expect(mapPinPreview(night)?.price).toBe('€0.36')
+    expect(mapPinPreview({ ...night, current_price_min: null })).toBeNull()
+  })
+
+  it('uses the same paid tariff for the card, filter and pin when a flag conflicts', () => {
+    const conflict = row({ price_min: 0.234, is_free: true })
+    expect(passesFilters(conflict, free, '')).toBe(false)
+    expect(stationPrice(conflict).value).toBe('€0.234 /kWh')
+    expect(mapPinPreview(conflict)?.price).toBe('€0.234')
+  })
+
+  it('never converts a non-euro price or treats the unknown amount as a zero', () => {
+    const foreign = row({ price_min: 0.1, price_currency: 'GBP' })
+    expect(passesFilters(foreign, { ...free, maxPrice: 0.2 }, '')).toBe(false)
+    expect(stationPrice(foreign).value).not.toContain('€')
+    expect(mapPinPreview(foreign)).toBeNull()
+  })
+
+  it('prefers free then cheaper then unpriced when equally actionable', () => {
+    const rows = [row({ id: 'dearer', price_min: 0.25 }), row({ id: 'unknown', price_min: null }),
+      row({ id: 'cheaper', price_min: 0.15, lat: 40.01 }), row({ id: 'free', lat: 40.03 })]
+    expect(sortNearbyBySafetyAndDistance(rows, { lat: 40, lon: -3 }).map(s => s.id))
+      .toEqual(['free', 'cheaper', 'dearer', 'unknown'])
+  })
+})
+
+describe('finder confidence', () => {
+  it.each([{ cache_stale: true }, { verification: {} }, { verification: { live_verified: true, level: 'official' } }])(
+    'withholds both the live count and Go decision when authority is missing %o', extra => {
+      const st = row({ lead: false, available: 2, total_evse: 2, verification: { live_verified: true },
+        decision: { level: 'go', label: 'Go now', reason: 'One bay available' }, ...extra })
+      const html = renderToStaticMarkup(<StationCard st={st} />)
+      expect(html).toContain('Not live')
+      expect(html).not.toContain('Go now')
+      expect(html).not.toContain('One bay available')
+      expect(passesFilters(st, { ...DEFAULT_FILTERS, available: true }, '')).toBe(false)
+    })
+
+  it('keeps the directory while retrying a failed live refresh', () => {
+    const instant = { stations: [], leads: [row({})] }
+    const live = { stations: [row({ lead: false })], leads: [] }
+    const result = chooseChargersData({ overview: false, live, instant, isPlaceholder: false,
+      isFetching: true, isError: true, viewportBbox: null })
+    expect(result.data).toBe(instant)
+    expect(result.usingInstant).toBe(true)
+  })
+
+  it('keeps a parking fee legible beside free energy even with other cautions', () => {
+    const html = renderToStaticMarkup(<StationCard st={row({ access: { level: 'customer' },
+      parking: { paid: true, label: 'Paid parking', cost_hint: '€2/hour' } })} />)
+    expect(html).toContain('Customers only')
+    expect(html).toContain('€2/hour')
+    expect(html).toContain('Free')
+  })
+})

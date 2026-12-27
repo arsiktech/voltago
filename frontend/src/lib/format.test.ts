@@ -932,10 +932,10 @@ describe('sortNearbyBySafetyAndDistance', () => {
   it('keeps live Go-now first, then sorts each honesty tier by distance', () => {
     const rows = [
       mk({ id: 'lead-far', lat: 39.506, lead: true, reliability: 'directory-map-free', decision: decision('verify') }),
-      mk({ id: 'check-far', lat: 39.533, lead: false, available: 0, decision: decision('check') }),
+      mk({ id: 'check-far', lat: 39.533, lead: false, available: 0, verification: { live_verified: true }, decision: decision('check') }),
       mk({ id: 'lead-near', lat: 39.472, lead: true, reliability: 'official-free', decision: decision('verify') }),
       mk({ id: 'go-far', lat: 39.515, lead: false, available: 1, decision: decision('go'), verification: { live_verified: true } }),
-      mk({ id: 'check-near', lat: 39.479, lead: false, available: 0, decision: decision('check') }),
+      mk({ id: 'check-near', lat: 39.479, lead: false, available: 0, verification: { live_verified: true }, decision: decision('check') }),
     ]
 
     expect(sortNearbyBySafetyAndDistance(rows, { lat: 39.47, lon: -0.37 }).map((row) => row.id)).toEqual([
@@ -985,17 +985,17 @@ describe('sortNearbyBySafetyAndDistance', () => {
 
 describe('availability (honesty-critical)', () => {
   it('live + free socket reads available (go)', () => {
-    const a = availability(mk({ lead: false, connector_summary: { available: 2, total: 2 } }))
+    const a = availability(mk({ lead: false, verification: { live_verified: true }, connector_summary: { available: 2, total: 2 } }))
     expect(a.tone).toBe('go')
     expect(a.label).toBe('2/2 available')
   })
   it('live + none free reads busy, never available', () => {
-    const a = availability(mk({ lead: false, connector_summary: { available: 0, total: 2, out_of_service: 0 } }))
+    const a = availability(mk({ lead: false, verification: { live_verified: true }, connector_summary: { available: 0, total: 2, out_of_service: 0 } }))
     expect(a.tone).toBe('check')
     expect(a.available).toBe(0)
   })
   it('all out-of-service reads danger', () => {
-    const a = availability(mk({ lead: false, connector_summary: { available: 0, total: 2, out_of_service: 2 } }))
+    const a = availability(mk({ lead: false, verification: { live_verified: true }, connector_summary: { available: 0, total: 2, out_of_service: 2 } }))
     expect(a.tone).toBe('danger')
   })
   it('leads are never shown as live', () => {
@@ -1004,13 +1004,13 @@ describe('availability (honesty-critical)', () => {
     expect(a.label).toBe('Not live')
   })
   it('clamps available > total from noisy upstreams', () => {
-    const a = availability(mk({ lead: false, connector_summary: { available: 2, total: 1 } }))
+    const a = availability(mk({ lead: false, verification: { live_verified: true }, connector_summary: { available: 2, total: 1 } }))
     expect(a.total).toBe(2)
     expect(a.label).toBe('2/2 available')
   })
   it('exposes free / in-use / out counts for the port breakdown', () => {
     const a = availability(
-      mk({ lead: false, connector_summary: { available: 1, busy: 2, charging: 1, out_of_service: 1, total: 4 } }),
+      mk({ lead: false, verification: { live_verified: true }, connector_summary: { available: 1, busy: 2, charging: 1, out_of_service: 1, total: 4 } }),
     )
     expect(a.available).toBe(1)
     expect(a.busy).toBe(2)

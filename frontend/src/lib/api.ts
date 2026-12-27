@@ -116,7 +116,28 @@ export function chargersQueryOptions(query: ChargersQuery) {
   const { overview, enabled } = query
   return queryOptions({
     queryKey: chargersQueryKey(query),
-    queryFn: ({ signal }) => getJSON<ChargersResponse>(chargersUrl(query), 45000, signal),
+    queryFn: async ({ signal }) => {
+      const response = await getJSON<ChargersResponse>(chargersUrl(query), 45000, signal)
+      if (!Array.isArray(response?.stations) || !Array.isArray(response.leads) ||
+        [response.stations, response.leads].some(rows => rows.some(row => !row?.id))) {
+        throw new TransportError('invalid-response')
+      }
+      const cache = response.cache
+      // Offline snapshots can outlive a price window. Mixed responses still carry
+      // independent, current rows where the backend explicitly preserves authority.
+      const offline = response.meta?.offline === true || cache?.offline === true
+      const stale = offline || ((cache?.stale === true || cache?.live_failed === true) && !cache.fresh_live_authority)
+      const directory = overview || cache?.live_supported === false || response.meta?.coverage?.mode === 'directory'
+      return {
+        ...response,
+        stations: directory || stale || cache?.fresh_live_authority === false
+          ? response.stations.map(row => ({ ...row, cache_stale: true })) : response.stations,
+        leads: response.leads.map(row => offline ? { ...row, lead: true, cache_stale: true }
+          : row.lead ? row : { ...row, lead: true }),
+      }
+    },
+    // Let the service worker try its non-personal directory cache even when offline.
+    networkMode: 'offlineFirst',
     enabled: enabled !== false,
     placeholderData: keepPreviousData,
     staleTime: 30000,

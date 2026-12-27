@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import { stationTitle, boundedLabel } from '../lib/provider'
 import { sourceName, stationSourceAction } from '../lib/stationSource'
-import { mapPinPreview, stationPrice } from '../lib/stationPresentation'
+import { mapPinPreview, parkingText, stationPrice } from '../lib/stationPresentation'
 import { guardBasemapShieldFilters } from '../lib/basemap'
 import * as maplibregl from 'maplibre-gl'
 import mapWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
@@ -9,16 +9,23 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 import type { FeatureCollection, Point } from 'geojson'
 import type { Bbox, Coords, Station, Viewport } from '../types'
 import { mapBounds, normalizeBbox, wrapLongitude } from '../lib/geo'
+import { stationHitId } from '../lib/discovery'
 import { setFeedbackMap } from '../lib/mapSnapshot'
 import {
-  decisionLevel,
-  hasVerifiedPrice,
+  displayDecisionLevel,
+  finderPrice,
+  finderTier,
+  hasLiveStatus,
+  isParkingRisk,
+  isRouteReady,
   isPrivateAccess,
   mapsUrl,
   googleMapsLink,
   powerText,
   privateAccess,
   sanePowerKw,
+  stationAgeText,
+  tariffWindow,
 } from '../lib/format'
 
 // v6 is ESM-only. Vite must bundle the worker and its shared imports together;
@@ -41,13 +48,6 @@ const prefersReducedMotion = (): boolean =>
 
 function priceIconId(label: string, level: string, theme: 'light' | 'dark', priv: boolean, detail = ''): string {
   return `price:${theme}:${level}:${priv ? 'p' : 'o'}:${label}:${detail}`
-}
-
-// Lower sorts first → wins MapLibre's collision placement. Live + cheaper + go-now bubble up.
-function priceSort(st: Station, label: string): number {
-  const base = st.lead ? 1000 : 0
-  const price = label === 'Free' ? 0 : (st.price_min ?? 1)
-  return Math.round(base + price * 100)
 }
 
 const PILL_DPR = 2
@@ -245,9 +245,9 @@ function ensurePriceIcons(map: maplibregl.Map, stations: Station[], theme: 'ligh
     const preview = mapPinPreview(s)
     if (!preview) continue
     const priv = isPrivateAccess(s)
-    const id = priceIconId(preview.price, decisionLevel(s), theme, priv, preview.detail)
+    const id = priceIconId(preview.price, displayDecisionLevel(s), theme, priv, preview.detail)
     if (map.hasImage(id)) continue
-    const { image, pixelRatio } = makePriceImage(preview.price, decisionLevel(s), theme, priv, preview.detail)
+    const { image, pixelRatio } = makePriceImage(preview.price, displayDecisionLevel(s), theme, priv, preview.detail)
     map.addImage(id, image, { pixelRatio })
   }
 }
@@ -294,19 +294,20 @@ function toGeoJSON(stations: Station[], theme: 'light' | 'dark'): FeatureCollect
     features: stations
       .filter((s) => typeof s.lat === 'number' && typeof s.lon === 'number')
       .map((s) => {
-        const level = decisionLevel(s)
+        const level = displayDecisionLevel(s)
         const preview = mapPinPreview(s)
-        const free = hasVerifiedPrice(s) && (s.is_free || s.price_min === 0) ? 1 : 0
+        const price = preview ? finderPrice(s) : null
         const properties: Record<string, unknown> = {
           id: s.id,
           level,
           lead: s.lead ? 1 : 0,
-          free,
-          priceVal: free ? 0 : (s.price_min ?? 999),
+          free: price === 0 ? 1 : 0,
+          priceVal: price ?? 999,
         }
         if (preview) {
           properties.icon = priceIconId(preview.price, level, theme, isPrivateAccess(s), preview.detail)
-          properties.prio = priceSort(s, preview.price)
+          // MapLibre gives the lowest sort key first choice of space.
+          properties.prio = finderTier(s) * 1000 + Math.min(price ?? 999, 999)
         }
         return {
           type: 'Feature',
@@ -330,13 +331,13 @@ function popupHTML(st: Station): string {
   const total = cs?.total ?? st.total_evse ?? st.connector_count ?? (st.connectors?.length || null)
   let avail: string
   const stale = st.cache_stale === true
-  const notLive = st.lead || stale || st.verification?.live_verified === false
+  const notLive = !hasLiveStatus(st)
   if (!notLive && cs && cs.available != null) {
-    const parts = [`${cs.available} free`]
+    const parts = [`${cs.available} available`]
     if ((cs.busy ?? 0) > 0) parts.push(`${cs.busy} in use`)
     if ((cs.out_of_service ?? 0) > 0) parts.push(`${cs.out_of_service} out`)
     avail = parts.join(' · ')
-  } else if (!notLive && st.available != null && total != null) avail = `${st.available}/${total} free`
+  } else if (!notLive && st.available != null && total != null) avail = `${st.available}/${total} available`
   else if (notLive) avail = 'Not live'
   else avail = String(st.status || 'Unknown')
 
@@ -351,16 +352,17 @@ function popupHTML(st: Station): string {
           .filter(Boolean)
           .join(', ') || 'Unknown'
   const accessNote = privateAccess(st)?.label
-  const maps = notLive ? null : mapsUrl(st)
+  const maps = isRouteReady(st) ? mapsUrl(st) : null
   const googleMaps = googleMapsLink(st)
   const source = stationSourceAction(st)
   const provenance = source?.name || sourceName(st.primary_source?.url || st.source_url, st.primary_source?.name || st.source)
-  const kicker = stale ? 'Cached · not live' : notLive ? 'Not live' : avail
+  const kicker = [stale ? 'Cached · not live' : notLive ? 'Not live' : avail, stationAgeText(st)].filter(Boolean).join(' · ')
   const kickerColor = notLive ? 'var(--muted)' : 'var(--brand-strong)'
   const city = [st.address, st.city].filter(Boolean).join(' · ')
-  const access = accessNote || (notLive ? 'Verify on site' : 'Public')
-  const row = (label: string, value: string) =>
-    `<div style="display:grid;grid-template-columns:72px 1fr;gap:6px 8px;font-size:12px;line-height:1.4;padding:4px 0"><span style="color:var(--muted)">${escapeHtml(label)}</span><span style="font-weight:700;color:var(--fg);overflow-wrap:anywhere">${escapeHtml(value)}</span></div>`
+  const access = accessNote || st.access?.label || 'Verify on site'
+  const terms = [...price.notes, tariffWindow(st)?.label].filter(Boolean)
+  const row = (label: string, value: string, warn = false) =>
+    `<div class="pin-row"><span>${escapeHtml(label)}</span><strong${warn ? ' class="text-check"' : ''}>${escapeHtml(value)}</strong></div>`
 
   const btn = (href: string, label: string, primary: boolean, sourceAction = false) =>
     `<a${sourceAction ? ` data-station-source="${escapeHtml(source?.name || '')}"` : ''} href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;justify-content:center;flex:1;min-height:44px;padding:8px 10px;border-radius:10px;font-size:12px;font-weight:650;text-align:center;text-decoration:none;${
@@ -370,34 +372,33 @@ function popupHTML(st: Station): string {
     }">${escapeHtml(label)}</a>`
 
   const googleAction = btn(googleMaps.href, googleMaps.listing ? 'View Google Maps' : 'Search Google Maps', false)
-  const actionMarkup = notLive
-    ? (source ? btn(source.href, source.label, true, true) : '') + googleAction
-    : (maps ? btn(maps, 'Open in Maps', true) : '') +
-      (source ? btn(source.href, source.label, false, true) : '')
+  const actionMarkup = (maps ? btn(maps, 'Open in Maps', true) : '') +
+    (source ? btn(source.href, source.label, !maps, true) : '') + googleAction
 
   return (
     `<div class="volta-pin-card" data-station-id="${escapeHtml(st.id)}" style="min-width:0;width:min(268px,calc(100vw - 72px));overflow-wrap:anywhere">` +
-    `<div style="display:flex;align-items:center;gap:6px;text-transform:uppercase;letter-spacing:.08em;font-size:10px;font-weight:800;color:${kickerColor};margin-bottom:6px">${escapeHtml(kicker)}</div>` +
-    `<div style="font-weight:750;font-size:16px;line-height:1.2;letter-spacing:-.02em;margin-bottom:4px">${escapeHtml(stationTitle(st))}</div>` +
-    (city ? `<div style="font-size:11px;color:var(--muted);margin-bottom:8px">${escapeHtml(city)}</div>` : '') +
-    `<div style="border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:8px 0;margin-bottom:8px">` +
+    `<div class="pin-status" style="color:${kickerColor}">${escapeHtml(kicker)}</div>` +
+    `<div class="pin-title" style="font-weight:750;font-size:16px;line-height:1.2;letter-spacing:-.02em;margin-bottom:4px">${escapeHtml(stationTitle(st))}</div>` +
+    `<div class="pin-facts">` +
+    `<div style="border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:4px 0;margin-bottom:8px">` +
     row(price.label, price.value) +
-    (price.notes.length ? row('Terms', price.notes.join(' · ')) : '') +
+    row('Parking', parkingText(st), isParkingRisk(st)) +
+    (terms.length ? row('Terms', terms.join(' · ')) : '') +
     row('Speed', speed) +
     row('Plugs', connectors) +
     row('Chargers', points) +
     row('Access', access) +
     (provenance ? row('Source', provenance) : '') +
     `</div>` +
+    (city ? `<div style="font-size:11px;color:var(--muted);margin-bottom:8px">${escapeHtml(city)}</div>` : '') +
     `<p style="font-size:11px;line-height:1.4;color:var(--muted);margin:0 0 10px">${
       stale
         ? 'Cached, not live. Check source before driving.'
         : notLive
         ? 'Not live. Confirm price and access before driving.'
         : 'Live public data. Provider app and onsite signs still win.'
-    }</p>` +
-    (actionMarkup ? `<div${notLive ? ` data-google-maps="${googleMaps.listing ? 'listing' : 'search'}"` : ''} style="display:flex;gap:6px">${actionMarkup}</div>` : '') +
-    (!notLive ? `<div data-google-maps="${googleMaps.listing ? 'listing' : 'search'}" style="display:flex;margin-top:6px">${googleAction}</div>` : '') +
+    }</p></div>` +
+    `<div data-google-maps="${googleMaps.listing ? 'listing' : 'search'}" style="display:flex;gap:6px">${actionMarkup}</div>` +
     `</div>`
   )
 }
@@ -432,6 +433,7 @@ export const MapView = memo(function MapView({
   initialView?: FlyTarget | null
 }) {
   const [mapUnavailable, setMapUnavailable] = useState(false)
+  const [mapError, setMapError] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
   const userMarkerRef = useRef<maplibregl.Marker | null>(null)
@@ -608,6 +610,7 @@ export const MapView = memo(function MapView({
     const popup = new maplibregl.Popup({
       closeButton: true,
       closeOnClick: false,
+      focusAfterOpen: false,
       offset: 22,
       maxWidth: '320px',
       className: 'volta-popup',
@@ -618,31 +621,11 @@ export const MapView = memo(function MapView({
     popupRef.current = popup
     popup.on('close', () => {
       if (attachingPopupRef.current) return
-      if (popupRef.current === popup) onSelectRef.current(null)
+      // Programmatic cleanup must not deselect a newer list-only result.
+      if (selectedIdRef.current && popupRef.current === popup) onSelectRef.current(null)
     })
 
-    const openStation = (id: string | undefined, lngLat?: maplibregl.LngLatLike) => {
-      if (!id) return
-      const st = stationsByIdRef.current.get(id)
-      if (!st) {
-        popup.remove()
-        onSelectRef.current(null)
-        return
-      }
-      popup.setLngLat(lngLat ?? [st.lon, st.lat]).setHTML(popupHTML(st))
-      if (!popup.isOpen()) {
-        attachingPopupRef.current = true
-        try { popup.addTo(map) } finally { attachingPopupRef.current = false }
-      }
-      onSelectRef.current(id)
-    }
-
     for (const layer of ['station-dot', 'station-price']) {
-      map.on('click', layer, (e) => {
-        e.originalEvent.stopPropagation()
-        const id = e.features?.[0]?.properties?.id as string | undefined
-        openStation(id, e.lngLat)
-      })
       map.on('mouseenter', layer, () => {
         map.getCanvas().style.cursor = 'pointer'
       })
@@ -654,9 +637,10 @@ export const MapView = memo(function MapView({
       if (!readyRef.current) return
       const queryLayers = ['station-dot', 'station-price'].filter((id) => Boolean(map.getLayer(id)))
       const hits = queryLayers.length ? map.queryRenderedFeatures(e.point, { layers: queryLayers }) : []
-      if (hits.length) return
-      popup.remove()
-      onSelectRef.current(null)
+      // Resolve both layers once. The same selection effect as a card click
+      // binds the popup to the station's coordinates and current evidence.
+      const id = stationHitId(hits)
+      onSelectRef.current(id && stationsByIdRef.current.has(id) ? id : null)
     })
 
     // Cluster click → zoom to expand.
@@ -772,8 +756,10 @@ export const MapView = memo(function MapView({
       moveTimer = setTimeout(emitViewport, 250)
     })
 
+    map.on('error', () => setMapError(true))
     map.on('style.load', () => {
       readyRef.current = true
+      setMapError(false)
       styleBasemap(map, themeRef.current)
       unfocusLoadedMap(map)
       addStationLayers(map, themeRef.current)
@@ -916,9 +902,26 @@ export const MapView = memo(function MapView({
     )
   }
 
-  return (
+  function retryMap() {
+    const map = mapRef.current
+    if (!map) return
+    setMapError(false)
+    readyRef.current = false
+    // Drop the failed style before retrying the same URL. Keep the camera and
+    // selection, and let the existing style.load listener restore current pins.
+    map.setStyle(null)
+    map.setStyle(basemapStyle(theme), { transformStyle: guardBasemapShieldFilters })
+  }
+
+  return <>
     <div className="discovery-map bg-surface-2" aria-hidden="true">
       <div ref={containerRef} className="h-full w-full" />
     </div>
-  )
+    {mapError && (
+      <div role="status" className="map-warning glass-strong">
+        <span>Map incomplete. The charger list still works.</span>
+        <button type="button" onClick={retryMap}>Retry map</button>
+      </div>
+    )}
+  </>
 })

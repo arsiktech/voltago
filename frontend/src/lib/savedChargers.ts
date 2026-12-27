@@ -4,6 +4,10 @@ const SESSION_KEY = 'volta.savedChargers.signedIn'
 const SAVED_KEY = 'volta.savedChargers'
 const MAX_SAVED = 200
 
+export function savedStorageChanged(key: string | null): boolean {
+  return key === null || key === SESSION_KEY || key === SAVED_KEY
+}
+
 export type SavedCharger = {
   id: string
   name: string
@@ -65,11 +69,12 @@ export function readSaved(storage: Storage): SavedCharger[] {
   }
 }
 
-export function writeSaved(storage: Storage, rows: SavedCharger[]): void {
+export function writeSaved(storage: Storage, rows: SavedCharger[]): boolean {
   try {
     storage.setItem(SAVED_KEY, JSON.stringify(rows.slice(0, MAX_SAVED)))
+    return true
   } catch {
-    /* The in-memory list still applies for this visit. */
+    return false
   }
 }
 
@@ -93,4 +98,9 @@ export function toggleSaved(rows: SavedCharger[], station: SavedCharger): SavedC
   if (!id) return rows
   if (rows.some((row) => row.id === id)) return rows.filter((row) => row.id !== id)
   return [{ id, name: cleanText(station.name, 200), city: cleanText(station.city, 120) || null }, ...rows].slice(0, MAX_SAVED)
+}
+
+/** Reconcile the requested state against the latest tab's data, even before its storage event arrives. */
+export function changeSaved(rows: SavedCharger[], station: SavedCharger, save: boolean): SavedCharger[] {
+  return rows.some(item => item.id === station.id) === save ? rows : toggleSaved(rows, station)
 }

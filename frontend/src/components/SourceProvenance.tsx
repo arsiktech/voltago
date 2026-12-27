@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import { ExternalLink, Plug, ShieldCheck, SquareParking, TriangleAlert } from 'lucide-react'
 import type { Station } from '../types'
-import { connectorInventoryText, corroboration, publicWebUrl, sourcePageConnectors, sourcePhotoLinks, tariffNotes } from '../lib/format'
+import { connectorInventoryText, corroboration, displayDecisionLevel, publicWebUrl, sourcePageConnectors, sourcePhotoLinks, tariffNotes } from '../lib/format'
 import { fadeSlide } from '../lib/motion'
 import { sourceName, stationSourceReference } from '../lib/stationSource'
 
@@ -48,7 +48,7 @@ export function SourceProvenance({ st }: { st: Station }) {
       animate="show"
       className="mt-3 space-y-3 border-t border-border pt-3"
     >
-      {st.decision?.reason && (
+      {st.decision?.reason && st.decision.level === displayDecisionLevel(st) && (
         <div className="text-xs text-muted">
           <span className="font-semibold uppercase tracking-wide">Why “{st.decision.label}”:</span>{' '}
           {st.decision.reason}
