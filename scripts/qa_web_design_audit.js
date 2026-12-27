@@ -12,14 +12,21 @@ const ports = Array.from({ length: 10 }, (_, index) => ({
 }));
 const station = {
   id: "audit-summary", name: "UITest compact station", city: "Barcelona", lat: 41.38, lon: 2.18,
-  lead: true, price_min: 0.22, connectors: ports, connector_count: 10, max_power_kw: 3.6,
+  lead: true, price_min: 0.14, connectors: ports, connector_count: 10, max_power_kw: 3.6,
   verification: { price_verified: true, location_verified: true }, reliability: "official-cheap",
   decision: { level: "verify", label: "Verify first", reason: "Not live. Confirm before driving." },
   access: { level: "restricted", label: "Members only", note: "Membership required." },
   parking: { paid: true, label: "Paid parking", note: "Parking is charged separately." },
   claim_conflict: { summary: "Confirm the charging and parking sources." },
-  pricing: [{ valid_from: "00:00", valid_until: "08:00", price: 0.22 }],
-  price_window_status: { label: "€0.22/kWh · 00:00–08:00", is_currently_within_standard: false },
+  pricing: [{ valid_from: "00:00", valid_until: "08:00", price: 0.14 }],
+  price_window_status: { label: "€0.14/kWh · 00:00–08:00", is_currently_within_standard: false },
+};
+// Distinct rates let the canvas check identify which tariff actually became a pin.
+const current = {
+  ...station, id: "audit-current", name: "UITest current rate", lat: 41.383,
+  price_min: 0.22, current_price_min: 0.22,
+  pricing: [{ valid_from: "08:00", valid_until: "00:00", price: 0.22 }],
+  price_window_status: { label: "€0.22/kWh · 08:00–00:00", is_currently_within_standard: true },
 };
 const unknown = { ...station, id: "audit-unknown", name: "UITest unknown price", price_min: null, detail_snapshot: "unavailable", lat: 41.381 };
 const outage = { ...station, id: "audit-outage", name: "UITest outage", status: "OUT_OF_SERVICE", lat: 41.382 };
@@ -53,7 +60,7 @@ async function run(browser, width, theme) {
   await page.route("**/api/**", route => {
     const url = new URL(route.request().url());
     const payload = url.pathname === "/api/chargers"
-      ? { stations: [], leads: [station, unknown, outage], cache: { stale: false }, meta: { truncated: true, coverage: { mode: "directory" } } }
+      ? { stations: [], leads: [station, unknown, outage, current], cache: { stale: false }, meta: { truncated: true, coverage: { mode: "directory" } } }
       : url.pathname === "/api/geocode" ? { results: [place(url.searchParams.get("q"))] }
       : {};
     return url.pathname === "/api/station" ? route.abort("failed") : route.fulfill({ json: payload });
@@ -79,6 +86,8 @@ async function run(browser, width, theme) {
   }
   await search(page, "Barcelona");
   assert.match(await card.innerText(), /Charging price/);
+  assert.match(await card.innerText(), /Unknown/, "An inactive window alone gives no current rate");
+  assert.doesNotMatch(await card.innerText(), /€0\.14/);
   assert.match(await card.innerText(), /10 × Wall outlet, type not published · 3.6 kW/);
   assert.equal(await card.locator("[data-card-caution]").count(), 1);
   assert.equal(await card.locator(".pill").count(), 1);
@@ -106,7 +115,7 @@ async function run(browser, width, theme) {
   await page.keyboard.press("Enter");
   await card.getByRole("region", { name: "Connector inventory" }).waitFor();
   assert.equal(await card.locator('[aria-label="Connector inventory"] li').count(), 10);
-  for (const text of ["Membership required.", "Parking is charged separately.", "Confirm the charging and parking sources.", "Price window, not active now:"]) assert((await card.innerText()).includes(text));
+  for (const text of ["Membership required.", "Parking is charged separately.", "Confirm the charging and parking sources.", "Price window, not active now: €0.14/kWh · 00:00–08:00"]) assert((await card.innerText()).includes(text));
   await details.press("Escape");
   assert.equal(await details.getAttribute("aria-expanded"), "false");
   assert(await details.evaluate(el => document.activeElement === el));
@@ -140,6 +149,7 @@ async function run(browser, width, theme) {
   assert(metrics.scroll <= width);
   assert.deepEqual(metrics.smallTargets, []);
   assert(metrics.pinText.includes("€0.22") && metrics.pinText.includes("3.6 kW"));
+  assert(!metrics.pinText.includes("€0.14"), "The inactive rate belongs in Details only");
   assert(!metrics.pinText.some(text => /Wall outlet|connector unspecified/.test(text)));
   // The deliberate failed detail request is expected; JavaScript errors are not.
   const unexpected = unexpectedBrowserErrors(logs, { allowServiceWorkerRegistrationBlocked: true }).filter(line => !/Failed to load resource: net::ERR_FAILED/.test(line));
