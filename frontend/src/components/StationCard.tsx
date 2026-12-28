@@ -165,7 +165,7 @@ function AvailabilityRow({ st }: { st: Station }) {
             style={{ color: (a.available as number) > 0 ? 'var(--go)' : 'var(--muted)' }}
           >
             {(a.available as number) > 0 ? <span className="live-dot" /> : <Dot color="var(--muted)" />}
-            <LiveNumber value={a.available as number} /> free
+            <LiveNumber value={a.available as number} /> available
           </span>
           {occupied > 0 && (
             <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--check)' }}>
@@ -312,7 +312,9 @@ function StationCardBase({
               </AnimatePresence>
             </span>
             {unit && <span className="block text-[11px] leading-snug text-muted">{unit}</span>}
-            {(windowInfo || priceInfo.notes.length > 0) && <span className="mt-1 block text-[11px] leading-snug text-muted">Conditions apply</span>}
+            {(windowInfo || priceInfo.notes.length > 0) && (
+              <span className="mt-1 block text-[11px] leading-snug text-muted">{windowInfo?.hint ?? 'Conditions apply'}</span>
+            )}
           </div>
         </div>
 

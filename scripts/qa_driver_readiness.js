@@ -103,7 +103,7 @@ function collect(page) {
         const availability = availabilityRows[0];
         const availabilityFacts = availability ? [...availability.querySelectorAll("span")].map((el) => norm(el.textContent)) : [];
         const availabilityVisible = Boolean(availability?.getClientRects().length && getComputedStyle(availability).visibility !== "hidden");
-        const freeMatch = availabilityFacts.map((fact) => /^(\d+) free$/.exec(fact)).find(Boolean);
+        const freeMatch = availabilityFacts.map((fact) => /^(\d+) available$/.exec(fact)).find(Boolean);
         return {
           id: w.getAttribute("data-station"),
           index: idx,
@@ -119,7 +119,7 @@ function collect(page) {
           tierBadge: art?.querySelector("[data-source-tier]")?.getAttribute("data-source-tier") || "",
           parkingRiskBadge: /Paid parking|Limited parking/i.test(art?.querySelector("[data-card-caution]")?.getAttribute("aria-label") || ""),
           freeCount: freeMatch ? Number(freeMatch[1]) : null,
-          liveSignal: availabilityVisible && availability?.getAttribute("data-availability") === "live" && availabilityFacts.some((fact) => /^(?:\d+ free|\d+ in use|\d+ out|Live · status unknown)$/.test(fact)),
+          liveSignal: availabilityVisible && availability?.getAttribute("data-availability") === "live" && availabilityFacts.some((fact) => /^(?:\d+ available|\d+ in use|\d+ out|Live · status unknown)$/.test(fact)),
           mapsHref: maps ? maps.href : "",
           mapsRel: maps ? maps.rel || "" : "",
           mapsTarget: maps ? maps.target || "" : "",
@@ -298,7 +298,7 @@ async function main() {
   const fakeLive = defaultState.cards.filter((c) => !c.notLive || c.freeCount != null || c.pillGo);
   expect(
     fakeLive.length === 0,
-    `default: overview leads presented with live/route-ready signals (Not live availability fact missing, "N free" or Go now shown): ${names(fakeLive)}`,
+    `default: overview leads presented with live/route-ready signals (Not live availability fact missing, "N available" or Go now shown): ${names(fakeLive)}`,
   );
   const misorder = routeReadyPrefixViolation(defaultState.cards);
   expect(!misorder, `default: a live card is ranked below leads: ${misorder}`);

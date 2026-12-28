@@ -24,7 +24,7 @@ import {
   privateAccess,
   sanePowerKw,
   stationAgeText,
-  tariffWindow,
+  tariffWindowText,
 } from '../lib/format'
 
 // v6 is ESM-only. Vite must bundle the worker and its shared imports together;
@@ -365,7 +365,7 @@ function popupHTML(st: Station): string {
   const kickerColor = notLive ? 'var(--muted)' : 'var(--brand-strong)'
   const city = [st.address, st.city].filter(Boolean).join(' · ')
   const access = accessNote || st.access?.label || 'Verify on site'
-  const terms = [...price.notes, tariffWindow(st)?.label].filter(Boolean)
+  const terms = [...price.notes, tariffWindowText(st)].filter(Boolean)
   const row = (label: string, value: string, warn = false) =>
     `<div class="pin-row"><span>${escapeHtml(label)}</span><strong${warn ? ' class="text-check"' : ''}>${escapeHtml(value)}</strong></div>`
 

@@ -166,8 +166,8 @@ async function main() {
     if (!/(free\b|€\s?\d)/i.test(card.selName)) {
       failures.push(`card ${n} readable content is missing a price (Free / €0.NN)`);
     }
-    if (!/(\d+\s+free|not live|live · status unknown)/i.test(card.selName)) {
-      failures.push(`card ${n} readable content is missing an availability fact (N free / Not live / status unknown)`);
+    if (!/(\d+\s+available|not live|live · status unknown)/i.test(card.selName)) {
+      failures.push(`card ${n} readable content is missing an availability fact (N available / Not live / status unknown)`);
     }
     if (!card.maps) failures.push(`card ${n} missing "Open in Maps" action link`);
     else if (!/^https?:/.test(card.maps.href)) failures.push(`card ${n} "Open in Maps" link has no usable href`);

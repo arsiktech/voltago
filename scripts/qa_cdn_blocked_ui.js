@@ -217,7 +217,7 @@ async function runOfflineScenario(browser) {
       status: (status?.textContent || "").replace(/\s+/g, " ").trim(),
       warning: roleStatuses.find((text) => /Showing cached data|Offline/.test(text)) || "",
       goNowCards: document.querySelectorAll(`${cardSel} .pill-go`).length,
-      liveAvailabilityCards: cards.filter((card) => /\d+ free/.test(card.textContent || "")).length,
+      liveAvailabilityCards: cards.filter((card) => /\d+ (?:free|available)/.test(card.textContent || "")).length,
       notLiveCards: cards.filter((card) => /Not live/.test(card.textContent || "")).length,
     };
   }, CARD_SEL);

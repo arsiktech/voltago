@@ -60,7 +60,7 @@ async function snapshot(page) {
       cardsNotLive: cards.filter((c) => /Not live/.test(c.textContent || "")).length,
       liveCardsHonest: cards
         .filter((c) => !/Not live/.test(c.textContent || ""))
-        .every((c) => /\d+\s*free|\d+\s*in use|\d+\s*out|status unknown/i.test(c.textContent || "")),
+        .every((c) => /\d+\s*available|\d+\s*in use|\d+\s*out|status unknown/i.test(c.textContent || "")),
       h1: clean(document.querySelector("section h1")?.textContent),
       modeLabel: clean(document.querySelector("section h1")?.previousElementSibling?.textContent),
       statusText: clean(document.querySelector("section .live-dot + span")?.textContent),
@@ -279,7 +279,7 @@ async function main() {
     failures.push(`live badge route-ready count ${liveBadge.live} does not match API coverage ${expectedLiveReady}`);
   }
   if (!live.liveCardsHonest) {
-    failures.push("a visible live card lacks availability/status markers (free / in use / status unknown)");
+    failures.push("a visible live card lacks availability/status markers (available / in use / status unknown)");
   }
 
   // 4) API + console contract.
