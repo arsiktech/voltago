@@ -391,11 +391,13 @@ function StationCardBase({
             type="button"
             data-save-charger={st.id}
             aria-pressed={signedIn ? saved : undefined}
-            aria-label={signedIn ? `${saved ? 'Saved' : 'Save'} ${stationTitle(st)}` : `Sign in for ${stationTitle(st)}`}
+            aria-label={signedIn ? `${saved ? 'Saved' : 'Save'} ${stationTitle(st)}` : `Sign in to save ${stationTitle(st)}`}
+            aria-description={saved && signedIn ? 'Activate to remove from Saved.' : 'Saved in this browser only. No account is created.'}
+            title={saved && signedIn ? 'Remove from Saved' : 'Save in this browser only. No account is created.'}
             onClick={event => { if (event.detail <= 1) onSave(st) }}
             className={`${secondaryActionClass} aria-pressed:border-brand aria-pressed:bg-brand aria-pressed:text-brand-contrast`}
           >
-            {signedIn ? (saved ? 'Saved' : 'Save') : 'Sign in'}
+            {signedIn ? (saved ? 'Saved' : 'Save') : 'Sign in to save'}
           </button>
         )}
         <motion.button

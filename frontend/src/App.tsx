@@ -377,12 +377,14 @@ export default function App() {
   })
   const savedIds = useMemo(() => new Set(saved.map((item) => item.id)), [saved])
   const memoryOnly = useRef(false)
+  const [saveWarning, setSaveWarning] = useState(false)
   useEffect(() => {
     const sync = (event: StorageEvent) => {
       const storage = browserStorage()
       if (!storage || event.storageArea !== storage || !savedStorageChanged(event.key) || memoryOnly.current) return
       setSignedIn(readSignedIn(storage))
       setSaved(readSaved(storage))
+      setSaveWarning(false)
     }
     window.addEventListener('storage', sync)
     return () => window.removeEventListener('storage', sync)
@@ -714,7 +716,7 @@ export default function App() {
 
   const signIn = () => {
     const storage = browserStorage()
-    if (storage) writeSignedIn(storage, true)
+    if (!storage || !writeSignedIn(storage, true)) setSaveWarning(true)
     setSignedIn(true)
   }
   const updateSaved = (record: SavedCharger, save: boolean) => {
@@ -723,6 +725,7 @@ export default function App() {
       const rows = storage && !memoryOnly.current ? readSaved(storage) : saved
       const next = changeSaved(rows, record, save)
       if (storage) memoryOnly.current = !writeSaved(storage, next)
+      setSaveWarning(!storage || memoryOnly.current || !readSignedIn(storage))
       setSaved(next)
     }
     // Serialize competing tab writes where Web Locks are supported.
@@ -731,6 +734,7 @@ export default function App() {
   }
   const onSave = (station: Station) => {
     if (!signedIn) signIn()
+    if (showSaved && savedIds.has(station.id)) countRef.current?.focus()
     updateSaved({ id: station.id, name: station.name, city: station.city ?? null }, !signedIn || !savedIds.has(station.id))
   }
   const saveProps = {
@@ -743,9 +747,13 @@ export default function App() {
   if (showSaved && !signedIn) {
     body = (
       <div className="card p-5 text-center">
+        <p className="mb-3 text-sm text-fg-soft">Sign in to save chargers in this browser. No account is created.</p>
         <button
           type="button"
-          onClick={signIn}
+          onClick={() => {
+            signIn()
+            countRef.current?.focus()
+          }}
           className="min-h-11 rounded-xl bg-brand px-5 text-sm font-semibold text-brand-contrast transition-colors hover:bg-brand-strong"
         >
           Sign in
@@ -756,9 +764,13 @@ export default function App() {
     body = (
       <div className="card p-5 text-center">
         <p className="text-sm font-semibold text-fg">No saved chargers</p>
+        <p className="mt-1 text-xs text-muted">Choose Save on a charger to keep it in this browser.</p>
         <button
           type="button"
-          onClick={() => setShowSaved(false)}
+          onClick={() => {
+            setShowSaved(false)
+            countRef.current?.focus()
+          }}
           className="mt-3 min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong"
         >
           Show chargers
@@ -796,7 +808,10 @@ export default function App() {
                   <p className="mt-1 text-xs text-muted">{savedAbsenceText(savedListing.data?.[item.id])}</p>
                   <button
                     type="button"
-                    onClick={() => updateSaved(item, false)}
+                    onClick={() => {
+                      countRef.current?.focus()
+                      updateSaved(item, false)
+                    }}
                     aria-label={`Remove ${name}`}
                     className="mt-3 min-h-11 rounded-xl border border-border bg-surface px-3 text-sm font-semibold text-fg-soft transition-colors hover:border-border-strong"
                   >
@@ -1109,6 +1124,11 @@ export default function App() {
           </div>
 
           <div ref={statusRef} className="discovery-status space-y-2">
+            {saveWarning && (
+              <p role="status" className="text-xs font-semibold text-check">
+                Browser storage is unavailable. Changes to Saved may be lost on reload.
+              </p>
+            )}
             {/* role=status: screen readers hear the auto-refresh happen (qa_realtime_refresh). */}
             <motion.div
               className="relative flex items-center gap-2 overflow-hidden rounded-lg px-0.5 py-0.5 text-xs"

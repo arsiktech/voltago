@@ -30,13 +30,12 @@ export function readSignedIn(storage: Storage): boolean {
   }
 }
 
-export function writeSignedIn(storage: Storage, signedIn: boolean): void {
+export function writeSignedIn(storage: Storage, signedIn: boolean): boolean {
   try {
     if (signedIn) storage.setItem(SESSION_KEY, '1')
     else storage.removeItem(SESSION_KEY)
-  } catch {
-    /* The in-memory choice still applies for this visit. */
-  }
+    return true
+  } catch { return false }
 }
 
 function cleanText(value: unknown, limit: number): string {

@@ -24,7 +24,7 @@ describe('saved chargers', () => {
 
   it('keeps sign-in and saved chargers in the supplied storage', () => {
     const storage = memory()
-    writeSignedIn(storage, true)
+    expect(writeSignedIn(storage, true)).toBe(true)
     writeSaved(storage, [charger('a', 'Harbor')])
     expect(readSignedIn(storage)).toBe(true)
     expect(readSaved(storage)).toEqual([charger('a', 'Harbor')])
@@ -57,6 +57,7 @@ describe('saved chargers', () => {
   it('reports a failed write so the next change can use the in-memory list', () => {
     const storage = memory()
     storage.setItem = () => { throw new Error('Quota exceeded') }
+    expect(writeSignedIn(storage, true)).toBe(false)
     expect(writeSaved(storage, [charger('a')])).toBe(false)
   })
 
