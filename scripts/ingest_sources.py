@@ -3744,6 +3744,38 @@ def merge_media(items: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _item_detail_dict(item: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    for container, key in (
+        (item.get("raw"), "detail"),
+        (item.get("canarias_detail_evidence"), "detail"),
+        (item.get("source_details_evidence"), "identity"),
+    ):
+        if isinstance(container, dict) and isinstance(container.get(key), dict) and container[key]:
+            return container[key]
+    return None
+
+
+def _filtered_item_site_restrictions(item: Any, base: Dict[str, Any], page_identity_matches) -> List[Dict[str, str]]:
+    if not isinstance(item, dict) or not item.get("site_restrictions"):
+        return []
+    detail = _item_detail_dict(item)
+    if detail is None:
+        return _sr.merge_site_restrictions(item.get("site_restrictions"))
+    matched, reason = page_identity_matches(base, detail)
+    same_self = item is base or (item.get("id") is not None and item.get("id") == base.get("id"))
+    if matched or (same_self and reason == "detail_identity_not_corroborated"):
+        return _sr.merge_site_restrictions(item.get("site_restrictions"))
+    sd = item.get("source_details") if isinstance(item.get("source_details"), dict) else {}
+    carried = item.get("source_details_evidence") if isinstance(item.get("source_details_evidence"), dict) else {}
+    bad = (detail.get("source_url"), detail.get("canonical_url"), sd.get("source_url"), carried.get("source_url"))
+    return [
+        e for e in _sr.exclude_restriction_urls(item.get("site_restrictions"), bad)
+        if not (e["field"].startswith("detail.") and not e["source_url"])
+    ]
+
+
 def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> None:
     """Carry station-page metadata through both merge stages without changing authority."""
     try:
@@ -3751,19 +3783,17 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
     except ImportError:
         from canarias_details import page_identity_matches
     candidates = []
-    restriction_inputs: List[Any] = [base.get("site_restrictions")]
+    detail_restrictions: List[Any] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        raw = item.get("raw") or {}
-        carried = item.get("source_details_evidence") or {}
-        overlay = item.get("canarias_detail_evidence") or {}
-        detail = raw.get("detail") or overlay.get("detail") or carried.get("identity")
-        detail_matched = bool(detail and page_identity_matches(base, detail)[0])
-        if item.get("site_restrictions"):
-            bad = (detail.get("source_url"), detail.get("canonical_url"), (item.get("source_details") or {}).get("source_url")) if (detail and not detail_matched) else ()
-            restriction_inputs.append(_sr.exclude_restriction_urls(item.get("site_restrictions"), bad) if bad else item.get("site_restrictions"))
-        if not item.get("source_details") or not detail_matched:
+        raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+        carried = item.get("source_details_evidence") if isinstance(item.get("source_details_evidence"), dict) else {}
+        overlay = item.get("canarias_detail_evidence") if isinstance(item.get("canarias_detail_evidence"), dict) else {}
+        source_details = item.get("source_details") if isinstance(item.get("source_details"), dict) else None
+        detail = _item_detail_dict(item)
+        detail_matched = bool(detail is not None and page_identity_matches(base, detail)[0])
+        if not source_details or not detail_matched or detail is None:
             continue
         # A canonical row can keep another source's raw payload. Carry only the
         # correlated station identity and original fetch facts separately, so a
@@ -3773,30 +3803,30 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
         if isinstance(detail.get("coordinates"), dict):
             identity["coordinates"] = dict(detail["coordinates"])
         proof = {"identity": identity,
-                 "source_url": item["source_details"].get("source_url") or detail.get("source_url")}
-        fetch = raw.get("detail_fetch") or overlay.get("fetch") or {}
+                 "source_url": source_details.get("source_url") or detail.get("source_url")}
+        fetch = raw.get("detail_fetch") if isinstance(raw.get("detail_fetch"), dict) else (
+            overlay.get("fetch") if isinstance(overlay.get("fetch"), dict) else {}
+        )
         fetched_at = fetch.get("fetched_at") or carried.get("fetched_at")
         if fetched_at:
             proof["fetched_at"] = fetched_at
-        cache = fetch.get("cache") or {}
+        cache = fetch.get("cache") if isinstance(fetch.get("cache"), dict) else {}
         for key in ("stale", "fallback"):
             if key in cache:
                 proof[key] = cache[key]
             elif key in carried:
                 proof[key] = carried[key]
-        tariff = item.get("tariff_details") or {}
+        tariff = item.get("tariff_details") if isinstance(item.get("tariff_details"), dict) else {}
         if proof.get("stale"):
             tariff = {}
-        restriction_inputs.append(_sr.extract_canarias_site_restrictions(
+        detail_restrictions.append(_sr.extract_canarias_site_restrictions(
             detail, source=item.get("source") or "Canarias te recarga public map", source_url=proof.get("source_url") or "",
         ))
         # A metadata-only row cannot hide a known hourly/session condition.
         # Keep the input reliability order when no such condition exists.
         conditional = item.get("price_min") is None and tariff_has_conditions_or_cost(tariff)
         candidates.append((conditional, item, tariff, proof))
-    merged_restrictions = _sr.merge_site_restrictions(*restriction_inputs)
-    if merged_restrictions:
-        base["site_restrictions"] = merged_restrictions
+    _merge_record_site_restrictions(base, items, extra=detail_restrictions)
     if not candidates:
         return
     _, item, tariff, proof = max(candidates, key=lambda candidate: candidate[0])
@@ -3820,10 +3850,15 @@ def tariff_has_conditions_or_cost(tariff: Dict[str, Any]) -> bool:
         for c in tariff.get("components") or [])
 
 
-def _merge_record_site_restrictions(base: Dict[str, Any], items: Iterable[Dict[str, Any]]) -> None:
+def _merge_record_site_restrictions(base: Dict[str, Any], items: Iterable[Dict[str, Any]], *, extra: Iterable[Any] = ()) -> None:
+    try:
+        from .canarias_details import page_identity_matches
+    except ImportError:
+        from canarias_details import page_identity_matches
     merged = _sr.merge_site_restrictions(
-        base.get("site_restrictions"),
-        *(item.get("site_restrictions") for item in items if isinstance(item, dict)),
+        _filtered_item_site_restrictions(base, base, page_identity_matches),
+        *(_filtered_item_site_restrictions(item, base, page_identity_matches) for item in items if isinstance(item, dict)),
+        *extra,
     )
     if merged:
         base["site_restrictions"] = merged
@@ -3923,7 +3958,6 @@ def dedupe(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         base["source_integration"] = merge_source_integration(items, base)
         base["media"] = merge_media(items)
         merge_source_details(items, base)
-        _merge_record_site_restrictions(base, items)
         has_restricted_free = (
             any(((item.get("access") or {}).get("level") == "restricted") for item in items)
             or any(ACCESS_LIMIT_RE.search(s.get("evidence") or "") for s in sources)
@@ -4450,7 +4484,6 @@ def merge_cross_source_duplicates(records: List[Dict[str, Any]], *, radius_km: f
         base["source_integration"] = merge_source_integration(items, base)
         base["media"] = merge_media(items)
         merge_source_details(items, base)
-        _merge_record_site_restrictions(base, items)
         has_restricted_free = any(
             ((item.get("access") or {}).get("level") == "restricted")
             or any(ACCESS_LIMIT_RE.search(str(source.get("evidence") or "")) for source in item.get("sources", []) if isinstance(source, dict))

@@ -251,26 +251,46 @@ def _hardware_quality(record: dict) -> tuple:
             sum(c.get("power_kw") is not None for c in connectors), bool(record.get("max_power_kw")))
 
 
-def _contribution_matches_site(old: dict, contrib: dict, parser, engine) -> bool:
-    detail = (contrib.get("raw") or {}).get("detail") if isinstance(contrib, dict) else None
+def _contribution_sort_key(record: dict) -> tuple:
+    raw = record.get("raw") if isinstance(record.get("raw"), dict) else {}
+    detail = raw.get("detail") if isinstance(raw.get("detail"), dict) else {}
+    return (
+        str(raw.get("source_record_id") or ""),
+        str(detail.get("canonical_url") or detail.get("source_url") or record.get("source_url") or ""),
+        str(record.get("id") or ""),
+        str(detail.get("station_name") or record.get("name") or ""),
+        str(detail.get("address") or record.get("address") or ""),
+    )
+
+
+def _contribution_matches_site(old: dict, contrib: dict, parser, engine) -> tuple[bool, bool]:
+    if not isinstance(old, dict) or not isinstance(contrib, dict):
+        return False, False
+    raw = contrib.get("raw") if isinstance(contrib.get("raw"), dict) else {}
+    detail = raw.get("detail")
     if not isinstance(detail, dict) or not detail:
-        return False
+        return False, False
     try:
         displacement = engine._dist_km(old, contrib)
         old_lon = float(old.get("lon"))
     except (KeyError, TypeError, ValueError):
-        return False
+        return False, False
     if not math.isfinite(displacement) or displacement > 0.25 or not math.isfinite(old_lon):
-        return False
+        return False, False
     prefixes = {c[:2] for c in re.findall(r"\b(?:35|38)\d{3}\b", str(detail.get("address") or ""))}
     if (old_lon <= -16.0 and prefixes == {"35"}) or (old_lon >= -15.9 and prefixes == {"38"}):
-        return False
+        return False, False
     same_site, site_reason = parser.page_identity_matches(old, detail)
+    if same_site:
+        return True, True
+    old_raw = old.get("raw") if isinstance(old.get("raw"), dict) else {}
+    old_rid, contrib_rid = str(old_raw.get("source_record_id") or ""), str(raw.get("source_record_id") or "")
+    same_marker_id = not (old_rid and contrib_rid and old_rid != contrib_rid)
     same_marker_position = (
-        _canarias(old) and displacement <= 0.05
-        and site_reason not in {"detail_floor_conflict", "detail_explicit_coordinate_conflict", "detail_postcode_island_conflict"}
+        _canarias(old) and same_marker_id and displacement <= 0.05
+        and site_reason == "detail_identity_not_corroborated"
     )
-    return same_site or same_marker_position
+    return same_marker_position, False
 
 
 def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, dict]:
@@ -303,14 +323,21 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
         old = rows[index]
         detail_contributions = [
             c for c in contributions
-            if isinstance(c, dict) and isinstance((c.get("raw") or {}).get("detail"), dict) and (c.get("raw") or {}).get("detail")
+            if isinstance(c, dict) and isinstance(c.get("raw"), dict) and isinstance(c["raw"].get("detail"), dict) and c["raw"]["detail"]
         ]
         if not detail_contributions:
             continue
-        matched_contributions = [c for c in detail_contributions if _contribution_matches_site(old, c, parser, engine)]
-        if not matched_contributions:
+        matched_pairs = [
+            (exact, c)
+            for c in detail_contributions
+            for ok, exact in (_contribution_matches_site(old, c, parser, engine),)
+            if ok
+        ]
+        if not matched_pairs:
             report["primary_identity_held"].append(old["id"])
             continue
+        matched_pairs.sort(key=lambda pair: _contribution_sort_key(pair[1]))
+        matched_contributions = [c for _, c in matched_pairs]
         # Monotonically union site_restrictions across all matched contributions before picking metadata.
         merged_restrictions = merge_site_restrictions(
             old.get("site_restrictions"),
@@ -320,8 +347,11 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
                 source_url=c["raw"]["detail"].get("canonical_url") or c["raw"]["detail"].get("source_url") or c.get("source_url") or "",
             ) for c in matched_contributions),
         )
-        # Two old aliases of one marker do not represent extra sockets.
-        record = max(matched_contributions, key=lambda r: ("detail" in r.get("raw", {}), _hardware_quality(r)))
+        # Two old aliases of one marker do not represent extra sockets; pick deterministically.
+        record = min(
+            matched_pairs,
+            key=lambda pair: (not pair[0], tuple(-int(x) for x in _hardware_quality(pair[1])), _contribution_sort_key(pair[1])),
+        )[1]
         detail = record["raw"]["detail"]
         new = copy.deepcopy(old)
         if merged_restrictions:

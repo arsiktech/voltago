@@ -95,6 +95,7 @@ class NormalizationAndMergeTests(unittest.TestCase):
         cp = _entry("private", "OCM", "https://o/1", "UsageType.Title", "Private")
         ab = sr.merge_site_restrictions([p, on], [s, op, cp])
         self.assertEqual(ab, sr.merge_site_restrictions([s, op, cp], [p, on]))
+        self.assertEqual(sr.merge_site_restrictions(sr.merge_site_restrictions([p], [on, s]), [op, cp]), sr.merge_site_restrictions([p], sr.merge_site_restrictions([on, s], [op, cp])))
         self.assertEqual(sr.merge_site_restrictions(ab, ab), ab)
         self.assertEqual([(e["code"], e["scope"], e["source"], e["field"]) for e in ab], [("non_operational", "site", "REVE", "location.status"), ("private", "site", "OCM", "UsageType.Title"), ("private", "site", "OSM", "tags.access")])
 
@@ -139,6 +140,36 @@ class OsmSiteRestrictionsTests(unittest.TestCase):
         by_id = {r["raw"]["osm_id"]: r for r in recs}
         self.assertEqual(_codes(by_id[1001]["site_restrictions"]), ["customers", "private"])
         self.assertNotIn("site_restrictions", by_id[1002])
+
+    def test_source_osm_multilingual_note_precision_and_negation_scope(self) -> None:
+        base = {"amenity": "charging_station", "socket:type2": "2", "socket:type2:output": "22 kW"}
+        cases = [
+            (2001, "note:es", "Abierto al público en general y a clientes del hotel", []),
+            (2002, "note:es", "Abierto al público, gratuito para clientes del hotel", []),
+            (2003, "note:ca", "Obert al públic per a vehicles privats, sense restriccions", []),
+            (2004, "note:es", "Sin barreras y solo para clientes", ["customers"]),
+            (2005, "note:ca", "Sense barreres i només per a clients", ["customers"]),
+            (2006, "note", "No gate and customers only", ["customers"]),
+        ]
+        els = [({"type": "node", "id": oid, "lat": 39.47 + i * 0.002, "lon": -0.376, "tags": {**base, "name": f"S{oid}", k: text}}, None) for i, (oid, k, text, _) in enumerate(cases)]
+        recs: list = []
+        with patch.object(ing, "spain_tiles", return_value=[(39.0, -1.0, 40.0, 0.0)]), patch.object(ing, "osm_fetch_box", return_value=(els, [])):
+            ing.source_osm(recs)
+        by_id = {r["raw"]["osm_id"]: r for r in recs}
+        for oid, _, text, expected in cases:
+            got = _codes(by_id[oid].get("site_restrictions") or [])
+            self.assertEqual(got, expected, text)
+
+    def test_osm_string_detail_tag_survives_merge_and_build_payload(self) -> None:
+        els = [({"type": "node", "id": 3001, "lat": 39.47, "lon": -0.376, "tags": {"amenity": "charging_station", "name": "Garage EV", "access": "private", "detail": "garage", "socket:type2": "2", "socket:type2:output": "22 kW"}}, None)]
+        with patch.object(ing, "ACTIVE_SOURCE_ADAPTERS", (ing.source_osm,)), \
+             patch.object(ing, "spain_tiles", return_value=[(39.0, -1.0, 40.0, 0.0)]), \
+             patch.object(ing, "osm_fetch_box", return_value=(els, [])), \
+             patch.object(ing, "enrich_price_evidence", return_value={}):
+            payload = ing.build_payload()
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(len(payload["records"]), 1)
+        self.assertEqual(_codes(payload["records"][0]["site_restrictions"]), ["private"])
 
 
 class MapaReveSiteRestrictionsTests(unittest.TestCase):
@@ -198,6 +229,22 @@ class OcmSiteRestrictionsTests(unittest.TestCase):
         self.assertNotIn("site_restrictions", by_id[9003])
         self.assertEqual((_codes(by_id[9002]["site_restrictions"]), by_id[9002]["is_free"]), (["key_required", "membership_required", "non_operational", "permit"], True))
 
+    def test_ocm_unicode_digit_status_id_does_not_truncate_ingestion(self) -> None:
+        for bad in ("²", "①", "9" * 5000):
+            self.assertEqual(sr.extract_ocm_site_restrictions(_ocm(207, sid=bad, status={"Title": "Operational", "IsOperational": True})), [])
+        pois = [
+            {**_ocm(9101, title="Unicode Status", sid="²", status={"Title": "Operational", "IsOperational": True}), "UsageTypeID": "²"},
+            _ocm(9102, title="Valid Private After", usage={"Title": "Private"}),
+        ]
+        with gzip.open(self._tmp / "ocm_poi.json.gz", "wt", encoding="utf-8") as fh:
+            fh.writelines(json.dumps(p) + "\n" for p in pois)
+        recs: list = []
+        ing.source_openchargemap(recs)
+        by_id = {r["raw"]["ID"]: r for r in recs}
+        self.assertEqual(sorted(by_id), [9101, 9102])
+        self.assertNotIn("site_restrictions", by_id[9101])
+        self.assertEqual(_codes(by_id[9102]["site_restrictions"]), ["private"])
+
 
 class MonotonicMergePreservationTests(unittest.TestCase):
     def _osm(self, tags: dict, price_min: float | None = None) -> dict:
@@ -247,6 +294,39 @@ class MonotonicMergePreservationTests(unittest.TestCase):
         self.assertEqual(b_ab["site_restrictions"], b_ba["site_restrictions"])
         self.assertEqual(_codes(b_ab["site_restrictions"]), ["customers"])
 
+    def test_rejected_canarias_detail_never_leaks_through_dedupe_or_cross_source_merge(self) -> None:
+        def make_osm(name: str, addr: str = TF_ADDR) -> dict:
+            rows: list = []
+            ing.add_record(rows, source="OpenStreetMap public tags", source_url=OSM + "888", name=name, address=addr, city="Santa Cruz de Tenerife", lat=TF_LAT, lon=TF_LON, price_min=0.30, connector_labels=["Type 2"], max_power_kw=22.0, reliability="community-cost", raw={"access": "yes"})
+            return rows[0]
+
+        def make_ct(rid: str, url: str, name: str, addr: str, access: str) -> dict:
+            rec = _marker(rid, url, name=name, addr=addr)
+            art = ing.FetchArtifact(b"", url, "d.html", "2026-10-19T00:00:00Z", 0, False, False, False)
+            enrichment.apply_detail(rec, _detail(url, name=name, addr=addr, access=access), art, ing)
+            return rec
+
+        osm_f1 = make_osm("C.C. Martianez Planta -1")
+        ct_f2 = make_ct("81", CT + "p81002/", "C.C. Martianez Planta -2", TF_ADDR, "Parking privado, solo empleados")
+        ct_gc = make_ct("82", CT + "p82002/", "C.C. Martianez Planta -1", GC_ADDR, "Parking privado, solo empleados")
+        ct_match = make_ct("83", CT + "p83001/", "C.C. Martianez Planta -1", TF_ADDR, "Solo clientes del hotel")
+
+        for bad in (ct_f2, ct_gc):
+            for pair in ([osm_f1, bad], [bad, osm_f1]):
+                d_row = ing.dedupe([_dup(x) for x in pair])[0]
+                self.assertNotIn("site_restrictions", d_row)
+                m_rows, m_cnt = ing.merge_cross_source_duplicates([_dup(x) for x in pair])
+                self.assertEqual(m_cnt, 1)
+                self.assertNotIn("site_restrictions", m_rows[0])
+            base_copy = _dup(osm_f1)
+            ing.record_merged_ids(base_copy, [base_copy, _dup(bad)])
+            self.assertNotIn("site_restrictions", base_copy)
+
+        # Matching floor -1 replacement retains customers while rejecting floor -2 private/employees.
+        for trio in ([osm_f1, ct_f2, ct_match], [ct_f2, ct_match, osm_f1]):
+            d_row = ing.dedupe([_dup(x) for x in trio])[0]
+            self.assertEqual(_codes(d_row["site_restrictions"]), ["customers"])
+
 
 class CanariasOverlaySiteRestrictionsTests(unittest.TestCase):
     def _enriched(self, rid: str, url: str, *, name: str = "Hotel Atlantico", addr: str = TF_ADDR, access: str = "", desc: str = "", ports: int = 2, kw: float = 22.0) -> dict:
@@ -291,6 +371,38 @@ class CanariasOverlaySiteRestrictionsTests(unittest.TestCase):
         old = _marker("70", CT + "p70001/")
         old["site_restrictions"] = sr.extract_osm_site_restrictions({"access": "private"}, source_url=OSM + "70")
         self.assertEqual(_codes(self._overlay(old, [self._enriched("70", CT + "p70001/", access="Abierto al público")])["site_restrictions"]), ["private"])
+
+    def test_overlay_rejects_street_number_and_postcode_conflicts_and_is_deterministic(self) -> None:
+        # Natural alias via dedupe() for public Calle Real 10 refreshed with conflicting Calle Real 92 (private).
+        m1 = _marker("90", CT + "p90010/", name="Hotel Atlantico", addr=TF_ADDR)
+        m2 = _marker("91", CT + "p90092/", name="Hotel Atlantico", addr="Calle Real 92, 38003 Santa Cruz de Tenerife")
+        baseline_row = ing.dedupe([m1, m2])[0]
+        good_10 = self._enriched("90", CT + "p90010/", name="Hotel Atlantico", addr=TF_ADDR, access="Abierto al público")
+        bad_92 = self._enriched("91", CT + "p90092/", name="Hotel Atlantico", addr="Calle Real 92, 38003 Santa Cruz de Tenerife", access="Parking privado")
+        bad_92["id"] = m2["id"]
+        bad_pc = self._enriched("91", CT + "p90093/", name="Otro Sitio", addr="Avenida Anaga 5, 38001 Santa Cruz de Tenerife", access="Parking privado")
+        bad_pc["id"] = m2["id"]
+
+        for bad in (bad_92, bad_pc):
+            for order in ([good_10, bad], [bad, good_10]):
+                row = self._overlay(baseline_row, [_dup(x) for x in order])
+                self.assertNotIn("site_restrictions", row)
+                self.assertEqual(row["address"], TF_ADDR)
+            # Only conflicting marker -> held, baseline preserved without contamination.
+            cand, rep = enrichment.overlay_payload({"records": [_dup(baseline_row)]}, [_dup(bad)], ing)
+            self.assertEqual(rep["primary_identity_held"], [baseline_row["id"]])
+            self.assertNotIn("site_restrictions", cand["records"][0])
+
+        # Equal-hardware matched contributions select identical metadata/sources in either order.
+        old = _marker("95", CT + "p95001/")
+        old["merged_ids"] = ["eq-a", "eq-b"]
+        ea = self._enriched("95", CT + "p95001/", name="Hotel Atlantico Norte", addr=TF_ADDR, access="Abierto al público")
+        eb = self._enriched("95", CT + "p95002/", name="Hotel Atlantico Sur", addr="Calle Real, 10, 38003 Santa Cruz de Tenerife", access="Solo clientes")
+        ea["id"], eb["id"] = "eq-a", "eq-b"
+        r_ab = self._overlay(old, [_dup(ea), _dup(eb)])
+        r_ba = self._overlay(old, [_dup(eb), _dup(ea)])
+        self.assertEqual((r_ab["name"], r_ab["address"], r_ab["sources"], r_ab["site_restrictions"]), (r_ba["name"], r_ba["address"], r_ba["sources"], r_ba["site_restrictions"]))
+        self.assertEqual(_codes(r_ab["site_restrictions"]), ["customers"])
 
 
 class ServerContractCompatibilityTests(unittest.TestCase):

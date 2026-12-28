@@ -67,9 +67,9 @@ _OSM_LIFECYCLE = (
     ("operational_status", {"closed", "out_of_order", "outoforder", "broken", "inoperative", "non_operational", "removed", "disused", "abandoned", "demolished", "planned", "under_construction"}),
 )
 _CLAUSE_SPLIT_RE = re.compile(r"[.;!?\n|]+|\b(?:pero|però|but|however|sin\s+embargo|aunque|excepto|except|salvo|tot\s+i\s+que)\b", re.I)
-_PREFIX_SEP_RE = re.compile(r"[,:]|\s+-\s+")
+_PREFIX_SEP_RE = re.compile(r"[,:;—–]|\s+-\s+|\b(?:and|y|e|i)\b")
 _NEGATION_RE = re.compile(r"(?:^|\b)(?:no|not|non|never|without|sin|sense|ningun[oa]?|cap|no\s+(?:es|son|esta|estan|cal|hace\s+falta|requiere|necesita|es\s+necesari[oa]|longer)|ya\s+no|ja\s+no)\b", re.I)
-_PRIVATE_CAR_RE = re.compile(r"\b(?:private\s+(?:vehicles?|cars?|evs?|automobiles?)|(?:vehiculos?|vehicles?|coches?|cotxes?|turismos?)\s+privad[oa]?s?)\b", re.I)
+_PRIVATE_CAR_RE = re.compile(r"\b(?:private\s+(?:vehicles?|cars?|evs?|automobiles?)|(?:vehiculos?|vehicles?|coches?|cotxes?|turismos?)\s+(?:privad[oa]?s?|privats?|privades))\b", re.I)
 _CUST = r"clientes?|huespedes?|alojados?|clients?|hostes?|allotjats?"
 _EMPL = r"empleados?|personal|trabajadores?|empleats?|treballadors?"
 _RESI = r"residentes?|vecinos?|inquilinos?|residents?|veins?"
@@ -78,7 +78,7 @@ _MEMB = r"socios?|abonados?|miembros?|socis?|abonats?|membres?"
 _TEXT_PATTERNS: Tuple[Tuple[str, re.Pattern[str], bool], ...] = (
     ("private", re.compile(r"\b(?:privad[oa]s?|privats?|private(?:ly)?|propiedad\s+privada|propietat\s+privada|cerrad[oa]\s+al\s+publico|tancat\s+al\s+public)\b"), True),
     ("private", re.compile(r"\b(?:not\s+(?:open\s+to\s+(?:the\s+)?|for\s+)?public|no\s+public\s+access|no\s+(?:es\s+(?:de\s+uso\s+|un\s+(?:parking|aparcamiento|cargador)\s+)?|para\s+uso\s+)?public[oa]?|no\s+abiert[oa]\s+al\s+publico|no\s+obert\s+al\s+public)\b"), False),
-    ("customers", _excl(r"(?:hotel\s+)?(?:customers?|guests?|patrons?|shoppers?|clients?)", _CUST, r"(?:clientes?|huespedes?|clients?|hostes?)\s+del\s+(?:hotel|establecimiento|establiment|alojamiento|allotjament)"), True),
+    ("customers", _excl(r"(?:hotel\s+)?(?:customers?|guests?|patrons?|shoppers?|clients?)", _CUST), True),
     ("employees", _excl(r"employees?|staff|workers?|personnel", _EMPL), True),
     ("residents", _excl(r"residents?|tenants?", _RESI), True),
     ("permit", re.compile(rf"\b(?:permit\s+(?:holders?\s+)?(?:only|required)|(?:by\s+)?permit\s+only|authori[sz]ation\s+required|authori[sz]ed\s+(?:vehicles?|personnel|users?)\s+only|{_ONLY}\s+(?:vehiculos?\s+|vehicles?\s+|personal\s+)?(?:autorizados?|autoritzats?)|(?:solo|nomes)\s+(?:con|amb)\s+(?:permiso|permis|autorizacion|autoritzacio)|{_REQ}\s+(?:permiso|permis|autorizacion|autoritzacio)|(?:permiso|permis)\s+(?:requerido|necesario|requerit|obligatorio|obligatori)|(?:autorizacion|autoritzacio)\s+(?:previa|requerida|necesaria|obligatoria))\b"), True),
@@ -259,7 +259,18 @@ def extract_mapareve_site_restrictions(row: Any, *, source: str = "MapaREVE publ
 
 
 def _int_id(v: Any) -> Optional[int]:
-    return None if isinstance(v, bool) else v if isinstance(v, int) else int(v.strip()) if isinstance(v, str) and v.strip().isdigit() else None
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        s = v.strip()
+        if s.isascii() and s.isdigit():
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
 
 
 def extract_ocm_site_restrictions(poi: Any, *, source: str = "OpenChargeMap public snapshot", source_url: str = "") -> List[Dict[str, str]]:
