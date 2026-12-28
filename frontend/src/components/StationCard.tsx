@@ -1,6 +1,6 @@
 import { stationTitle } from '../lib/provider'
 import { stationSourceAction } from '../lib/stationSource'
-import { Component, lazy, memo, Suspense, useState, type ReactNode } from 'react'
+import { Component, lazy, memo, Suspense, useId, useRef, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   ChevronDown,
@@ -212,6 +212,8 @@ function StationCardBase({
 }) {
   const reduceMotion = useReducedMotion()
   const [open, setOpen] = useState(false)
+  const detailsRef = useRef<HTMLButtonElement>(null)
+  const detailsId = useId()
   const cautions = cardCautions(st)
   const caution = cautions[0]
   const tier = sourceTier(st)
@@ -261,6 +263,13 @@ function StationCardBase({
 
   return (
     <motion.article
+      aria-labelledby={`${detailsId}-title`}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !open || event.defaultPrevented) return
+        event.stopPropagation()
+        setOpen(false)
+        detailsRef.current?.focus()
+      }}
       initial={animateIn ? (reduceMotion ? { opacity: 0 } : { opacity: 0, y: 8 }) : false}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.24, delay: Math.min(index, 8) * 0.035, ease: [0.2, 0, 0, 1] }}
@@ -286,7 +295,7 @@ function StationCardBase({
       >
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
-            <h3 className="[overflow-wrap:anywhere] text-base font-semibold leading-snug text-fg">
+            <h3 id={`${detailsId}-title`} className="[overflow-wrap:anywhere] text-base font-semibold leading-snug text-fg">
               {stationTitle(st)}
             </h3>
             {(st.city || st.address) && (
@@ -390,14 +399,9 @@ function StationCardBase({
           </button>
         )}
         <motion.button
+          ref={detailsRef}
           onClick={() => setOpen((v) => !v)}
-          onKeyDown={(e) => {
-            // Escape collapses the disclosure, focus stays on the trigger (a11y contract).
-            if (e.key === 'Escape' && open) {
-              e.stopPropagation()
-              setOpen(false)
-            }
-          }}
+          aria-controls={open ? detailsId : undefined}
           aria-expanded={open}
           aria-label={`Source details for ${stationTitle(st)}`}
           whileTap={reduceMotion ? undefined : { scale: 0.96 }}
@@ -430,6 +434,7 @@ function StationCardBase({
       <AnimatePresence initial={false}>
         {open && (
           <motion.div
+            id={detailsId}
             initial={reduceMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
             animate={reduceMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
             exit={
