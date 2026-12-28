@@ -3,11 +3,12 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ChargersResponse, Station } from '../types'
 import { chargerListingQueryOptions, chargersQueryKey, chargersQueryOptions, stationDetailsQueryOptions, TransportError } from './api'
-import { DEFAULT_FILTERS, finderPrice, hasLiveStatus, hasVerifiedPrice, isRouteReady, passesFilters, priceText, priceUnit, statusTrustSummary, tariffNotes, tariffWindow, tariffWindowText } from './format'
+import { DEFAULT_FILTERS, finderPrice, hasLiveStatus, hasVerifiedPrice, isRouteReady, passesFilters, priceText, priceUnit, responseHasMixedLiveAuthority, statusTrustSummary, tariffNotes, tariffWindow, tariffWindowText } from './format'
 import { mapPinPreview, stationPrice } from './stationPresentation'
-import { ensureFreshnessTracker, isChargersResponseStale, isStationDetailsStale, maskStaleChargersResponse, maskStaleStation } from './stationFreshness'
+import { ensureFreshnessTracker, isChargersResponseStale, isStationDetailsStale, maskStaleChargersResponse, maskStaleStation, resolveTrustBannerFlags } from './stationFreshness'
 import { chargingEstimate, exampleVehicle } from './vehicles'
 import { SourceProvenance } from '../components/SourceProvenance'
+import { DecisionPill } from '../components/DecisionPill'
 import { StationConditions } from '../components/StationConditions'
 import StationDetails from '../components/StationDetails'
 
@@ -228,6 +229,111 @@ describe('upstream freshness fail-closed core', () => {
     await expect(c.fetchQuery({ ...chargersQueryOptions({ filters: { ...DEFAULT_FILTERS, maxPrice: 0.25 }, overview: false }), queryFn: async () => { throw new TransportError('cancelled') } })).rejects.toMatchObject({ kind: 'cancelled' })
     expect(t.getSnapshot().modes.live.outageVersion).toBe(0)
     expect(isChargersResponseStale(t.getSnapshot(), 'live', healthy)).toBe(false)
+    t.dispose(); c.clear()
+  })
+
+  it('masks Spanish currency/rate patterns, sources[].evidence, source_details.notes, and DecisionPill labels/tooltips when price_stale', () => {
+    const staleWithRealClaims = maskStaleStation(st({
+      decision: { level: 'check', label: 'Cheap later', reason: 'Cheap with listed connectors, but no currently available bay is confirmed.' },
+      source_details: {
+        source_name: 'Canarias te recarga',
+        source_url: 'https://example.org/v/info',
+        notes: ['Canarias te recarga tariff: First hour free, then €2.00/hour', 'Access via north garage gate'],
+      },
+      tariff_details: {
+        source_url: 'https://example.org/v/t',
+        text: '0,35 €/h después de 2 horas',
+        conditions: [
+          '0 € para clientes', 'Mínimo 2 €', '0,35 €/h después de 2 horas', '2€ por hora',
+          'Subscription rate required', 'Customers only', 'Check onsite signs',
+        ],
+      },
+      sources: [
+        { name: 'Endolla', url: 'https://example.org/s1', evidence: '€0.22/kWh applies only to normal charging in a B:SM car park during 00:00–07:59 with an eligible EcoVehicles or professional membership subscription; parking fees are separate.', attribution: 'Ajuntament de Barcelona', source_last_updated: '2026-10-20' },
+        { name: 'Badajoz', url: 'https://example.org/s2', evidence: 'BOP 129/2024 sets €0.25/kWh at connectors at or below 22 kW; higher-power connectors do not qualify.' },
+        { name: 'OSM', url: 'https://example.org/s3', evidence: 'OSM fee=no; charge=None; access=yes; operator=Lidl; capacity=2; sockets=Type 2' },
+        { name: 'Lidl', url: 'https://example.org/s4', evidence: 'Lidl official free-while-shopping policy + charging directories; not live telemetry.' },
+        { name: 'Registry', url: 'https://example.org/s5', evidence: 'Official location, address, access, connector and power facts.' },
+      ],
+    }))
+    expect(tariffNotes(staleWithRealClaims)).toEqual(['Customers only', 'Check onsite signs'])
+    const provHtml = renderToStaticMarkup(<SourceProvenance st={staleWithRealClaims} />)
+    for (const leaked of ['0 € para clientes', 'Mínimo 2 €', '0,35 €/h', '2€ por hora', 'Subscription rate', '€0.22/kWh', 'BOP 129/2024', 'OSM fee=no', 'free-while-shopping', 'Canarias te recarga tariff', 'Cheap later', 'Cheap with listed connectors']) {
+      expect(provHtml).not.toContain(leaked)
+    }
+    for (const kept of ['Customers only', 'Check onsite signs', 'Access via north garage gate', 'Official location, address, access, connector and power facts.', 'Ajuntament de Barcelona', '2026-10-20', 'https://example.org/s1', 'https://example.org/s3']) {
+      expect(provHtml).toContain(kept)
+    }
+
+    const cheapLaterPill = renderToStaticMarkup(<DecisionPill st={staleWithRealClaims} />)
+    expect(cheapLaterPill).toContain('Check first')
+    expect(cheapLaterPill).not.toContain('Cheap later')
+    expect(cheapLaterPill).not.toContain('Cheap with listed connectors')
+
+    const paidLead = maskStaleStation(st({
+      lead: true,
+      decision: { level: 'lead', label: 'Paid', reason: 'Charging costs €0.45/kWh, above the €0.30/kWh free/cheap standard; confirm the price in the operator app.' },
+    }))
+    const paidPill = renderToStaticMarkup(<DecisionPill st={paidLead} />)
+    expect(paidPill).toContain('Verify first')
+    expect(paidPill).not.toContain('>Paid<')
+    expect(paidPill).not.toContain('€0.45/kWh')
+
+    // Non-tariff access pill reason and HTTP 200 cache_stale Paid pill stay intact.
+    const accessVerify = maskStaleStation(st({ decision: { level: 'verify', label: 'Verify first', reason: 'Customers only during opening hours.' } }))
+    expect(renderToStaticMarkup(<DecisionPill st={accessVerify} />)).toContain('Customers only during opening hours.')
+    const c10Paid: Station = {
+      id: 'c10-paid', name: 'c10-paid', lat: 40.42, lon: -3.7, lead: false, cache_stale: true, price_min: 0.45,
+      decision: { level: 'lead', label: 'Paid', reason: 'Charging costs €0.45/kWh, above the €0.30/kWh free/cheap standard.' },
+    }
+    const c10Pill = renderToStaticMarkup(<DecisionPill st={c10Paid} />)
+    expect(c10Pill).toContain('>Paid<')
+    expect(c10Pill).toContain('Charging costs €0.45/kWh')
+  })
+
+  it('keeps mixed-live status banner active when cache.stale and cache.mixed_live are both true', async () => {
+    const c = mkClient(), t = ensureFreshnessTracker(c)
+    const mixedRes = live(
+      [st(), st({ id: 'v-stale', cache_stale: true, verification: { live_verified: false, price_verified: true, location_verified: true, level: 'stale' } })],
+      { cache: { stale: true, fresh_live_authority: true, mixed_live: true, live_failed: false } },
+    )
+    vi.stubGlobal('fetch', vi.fn(async () => ok(mixedRes)))
+    const loaded = await c.fetchQuery(chargersQueryOptions({ filters: DEFAULT_FILTERS, bbox: BBOX, overview: false }))
+    const upstreamStale = isChargersResponseStale(t.getSnapshot(), 'live', loaded)
+    expect(upstreamStale).toBe(false)
+    const responseMixedLive = !upstreamStale && responseHasMixedLiveAuthority(loaded)
+    expect(responseMixedLive).toBe(true)
+
+    const healthyMixed = resolveTrustBannerFlags({
+      effectiveData: loaded, responseMixedLive, noLiveMatches: false,
+      upstreamStale, modeHasOutage: false, liveFailed: false, hasVisibleCacheStaleRow: true,
+    })
+    expect(healthyMixed.mixedLive).toBe(true)
+    expect(statusTrustSummary({
+      overview: false, sourceBackedOnly: false, isFetching: false,
+      ...healthyMixed, updated: 'just now', liveReady: 1, leadCount: 0,
+    })).toEqual({
+      label: 'Live source + cached evidence · updated just now',
+      badge: '1 live · cached fallback',
+    })
+
+    // Filtered to only stale rows, during an outage, or offline must still fail closed to Cached chargers · not live.
+    for (const override of [
+      { noLiveMatches: true },
+      { upstreamStale: true, modeHasOutage: true },
+      { effectiveData: { ...loaded, cache: { ...loaded.cache, offline: true } } },
+    ]) {
+      const flags = resolveTrustBannerFlags({
+        effectiveData: loaded, responseMixedLive, noLiveMatches: false,
+        upstreamStale: false, modeHasOutage: false, liveFailed: false, hasVisibleCacheStaleRow: true,
+        ...override,
+      })
+      expect(flags.mixedLive).toBe(false)
+      expect(statusTrustSummary({
+        overview: false, sourceBackedOnly: true, isFetching: false,
+        ...flags, updated: 'just now', liveReady: 0, leadCount: 0,
+      })).toEqual({ label: 'Cached chargers · not live', badge: 'Not live' })
+    }
     t.dispose(); c.clear()
   })
 })

@@ -83,6 +83,33 @@ export function isChargersResponseStale(snap: FreshnessSnapshot, mode: Freshness
   return false
 }
 
+export function resolveTrustBannerFlags(args: {
+  effectiveData?: ChargersResponse | null
+  responseMixedLive: boolean
+  noLiveMatches: boolean
+  upstreamStale: boolean
+  modeHasOutage: boolean
+  liveFailed: boolean
+  hasVisibleCacheStaleRow: boolean
+}): { stale: boolean; mixedLive: boolean } {
+  const { effectiveData, responseMixedLive, noLiveMatches, upstreamStale, modeHasOutage, liveFailed, hasVisibleCacheStaleRow } = args
+  const offline = effectiveData?.cache?.offline === true || effectiveData?.meta?.offline === true
+  const stale =
+    Boolean(effectiveData) && (
+      effectiveData?.cache?.stale === true ||
+      offline ||
+      ((upstreamStale || modeHasOutage) && !liveFailed) ||
+      (noLiveMatches && !liveFailed && hasVisibleCacheStaleRow)
+    )
+  const mixedLive =
+    responseMixedLive &&
+    !noLiveMatches &&
+    !upstreamStale &&
+    !modeHasOutage &&
+    !offline
+  return { stale, mixedLive }
+}
+
 export function isStationDetailsStale(snap: FreshnessSnapshot, st: Station, detail?: Station | null, detailSnap?: string): { stale: boolean; rotated: boolean } {
   const token = detailSnap ?? st.detail_snapshot
   const v = detail ? (snap.detailVersions.get(detail) ?? 0) : 0

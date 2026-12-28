@@ -36,7 +36,7 @@ const leads = [0, 1, 2].map((index) => ({
   source_url: `https://example.org/charger/${index}`,
   sources: [{ name: "QA public source", kind: "directory", url: `https://example.org/charger/${index}` }],
   charge_claim: { type: index === 0 ? "free" : "cheap", source: "QA public source", url: `https://example.org/charger/${index}`, summary: index === 0 ? "Free charging for the first two hours." : "Source-reported charging tariff; not live availability." },
-  tariff_details: index === 0 ? { text: "First hour free", minimum_eur: 2, conditions: ["First hour free", "Customers only"] } : undefined,
+  tariff_details: index === 0 ? { text: "First hour free", minimum_eur: 2, conditions: ["First hour free", "0 € para clientes", "Mínimo 2 €", "0,35 €/h después de 2 horas", "2€ por hora", "Customers only"] } : undefined,
   parking_claim: { kind: "unknown", source: "QA public source", url: `https://example.org/charger/${index}`, summary: "Parking cost is unknown." },
 }));
 
@@ -540,7 +540,7 @@ async function staleFallbackMasking(browser, mapChunk) {
   await page.locator(".volta-popup").waitFor({ timeout: TIMEOUT });
   const popupText = await page.locator(".volta-popup").textContent();
   assert(popupText.includes("Cached · not live") && popupText.includes("Unknown") && popupText.includes("Customers only"), "Stale fallback popup missing stale/access copy");
-  assert(!popupText.includes("First hour free") && !popupText.includes("Minimum charge"), "Stale fallback popup leaked tariff terms");
+  assert(!popupText.includes("First hour free") && !popupText.includes("Minimum charge") && !popupText.includes("0 €") && !popupText.includes("Mínimo 2 €") && !popupText.includes("0,35 €/h") && !popupText.includes("2€ por hora"), "Stale fallback popup leaked tariff terms");
 
   staleMode = false;
   await page.getByRole("button", { name: "Refresh known charger leads", exact: true }).click();

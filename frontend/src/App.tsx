@@ -9,6 +9,7 @@ import {
   isChargersResponseStale,
   maskStaleChargersResponse,
   maskStaleStation,
+  resolveTrustBannerFlags,
   useUpstreamFreshness,
   type FreshnessMode,
 } from './lib/stationFreshness'
@@ -645,20 +646,21 @@ export default function App() {
   const noLiveMatches = visibleRows.length > 0 && !visibleRows.some(hasLiveStatus)
   const sourceBackedOnly = usingInstant || liveFailed || responseNotLive || noLiveMatches || upstreamStale || modeHasOutage
   const trustIsNotLive = overview || sourceBackedOnly
-  const showStaleBanner =
-    Boolean(effectiveData) && (
-      effectiveData?.cache?.stale === true ||
-      effectiveData?.cache?.offline === true ||
-      effectiveData?.meta?.offline === true ||
-      ((upstreamStale || modeHasOutage) && !liveFailed) ||
-      (noLiveMatches && !liveFailed && visibleRows.some(row => row.cache_stale))
-    )
+  const { stale: showStaleBanner, mixedLive } = resolveTrustBannerFlags({
+    effectiveData,
+    responseMixedLive,
+    noLiveMatches,
+    upstreamStale,
+    modeHasOutage,
+    liveFailed,
+    hasVisibleCacheStaleRow: visibleRows.some(row => row.cache_stale),
+  })
   const trustStatus = statusTrustSummary({
     overview,
     sourceBackedOnly,
     isFetching: query.isFetching,
     stale: showStaleBanner,
-    mixedLive: responseMixedLive && !noLiveMatches && !showStaleBanner,
+    mixedLive,
     updated,
     liveReady,
     leadCount,

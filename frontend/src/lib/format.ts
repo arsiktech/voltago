@@ -32,11 +32,19 @@ export function isTariffOrFreeClaim(text: string): boolean {
   const value = text.trim()
   if (!value) return false
   return (
-    /(?:[€£$]\s*\d|\d+(?:[.,]\d+)?\s*(?:€|£|\$|eur(?:os?)?|gbp|usd|cent(?:imo|s|imos)?s?)\b|\b(?:eur|gbp|usd)\s*\d)/i.test(value) ||
-    /(?:\/|per\s+)(?:kwh|kw\b|hour|hora|hr|min(?:ute|uto)?|session|sesi[oó]n|charge|carga)\b/i.test(value) ||
-    /\b(?:kwh|tarif[as]?|tariff|hourly\s+rate|flat\s+rate|session\s+fee|minimum\s+charge|idle\s+fee|connection\s+fee|activation\s+fee|charging\s+cost|charging\s+fee|charging\s+price|charging\s+rate|price\s+per|cost\s+per|billed?\s+at|charged?\s+at|from\s+€|capped\s+at|discount(?:ed)?|promotional)\b/i.test(value) ||
-    /\b(?:free|gratis|gratuit[oa]s?|complimentary|sin\s+coste|no\s+charge|zero\s+cost|0\s*€|€\s*0)\b/i.test(value)
+    /(?:[€£$]\s*\d|\d+(?:[.,]\d+)?\s*[€£$]|\d+(?:[.,]\d+)?\s*(?:eur(?:os?)?|gbp|usd|c[eé]nt(?:imo|s|imos)?s?)\b|\b(?:eur|gbp|usd)\s*\d|\b(?:from|desde)\s+[€£$])/i.test(value) ||
+    /(?:\/|\b(?:per|por)\s+)(?:kwh|kw\b|h\b|hour|hora|hr|min(?:ute|uto)?|session|sesi[oó]n|charge|carga)\b/i.test(value) ||
+    /\b(?:kwh|tarif[as]?|tariff|cheap(?:er|est)?|barat[oa]s?|econ[oó]mic[oa]s?|subscription(?:\s+rate)?|suscripci[oó]n|membership(?:\s+rate)?|hourly\s+rate|flat\s+rate|session\s+fee|minimum\s+charge|m[ií]nimo\s+\d|idle\s+fee|connection\s+fee|activation\s+fee|charging\s+cost|charging\s+fee|charging\s+price|charging\s+rate|energy\s+price|price\s+per|price\s+standard|price\s+window|cost\s+per|costs?\s+[€£$\d]|billed?\s+at|charged?\s+at|capped\s+at|within\s+the\s+cap|discount(?:ed)?|promotional|off[- ]peak)\b/i.test(value) ||
+    /\bfee\s*=\s*(?:no|yes|free|0)\b|\bcharge\s*=\s*(?!none\b|unknown\b)\S+/i.test(value) ||
+    /\b(?:free|gratis|gratuit[oa]s?|complimentary|sin\s+coste|no\s+charge|zero\s+cost)\b/i.test(value)
   )
+}
+
+/** Detects decision pill labels derived from a tariff/price classification hidden when price_stale is set. */
+export function isTariffDecisionLabel(label?: string): boolean {
+  const value = (label || '').trim()
+  if (!value) return false
+  return isTariffOrFreeClaim(value) || /^(?:paid|off\s*cap|price\s+lead|verify\s+price)$/i.test(value)
 }
 
 /** A schedule's lowest rate may be hours away. Keep it in Details, not the current comparison. */

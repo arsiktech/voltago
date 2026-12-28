@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import { ExternalLink, Plug, ShieldCheck, SquareParking, TriangleAlert } from 'lucide-react'
 import type { Station } from '../types'
-import { connectorInventoryText, corroboration, displayDecisionLevel, isTariffOrFreeClaim, publicWebUrl, sourcePageConnectors, sourcePhotoLinks, tariffNotes } from '../lib/format'
+import { connectorInventoryText, corroboration, displayDecisionLevel, isTariffDecisionLabel, isTariffOrFreeClaim, publicWebUrl, sourcePageConnectors, sourcePhotoLinks, tariffNotes } from '../lib/format'
 import { fadeSlide } from '../lib/motion'
 import { sourceName, stationSourceReference } from '../lib/stationSource'
 
@@ -41,6 +41,19 @@ export function SourceProvenance({ st }: { st: Station }) {
   const conditions = tariffNotes(st)
   const pageConnectors = sourcePageConnectors(st)
   const priceStale = st.price_stale === true
+  const detailNotes = (details?.notes || []).filter(
+    (note) => typeof note === 'string' && note.trim() && (!priceStale || !isTariffOrFreeClaim(note)),
+  )
+  const hasDetailsSection = Boolean(
+    details && (
+      details.description ||
+      details.opening_hours ||
+      details.access ||
+      contact ||
+      detailNotes.length > 0 ||
+      publicWebUrl(details.source_url)
+    ),
+  )
   const tariffText = priceStale
     ? 'Cached charging tariff hidden while data is stale. Check the source before driving.'
     : st.tariff_details?.text
@@ -55,7 +68,7 @@ export function SourceProvenance({ st }: { st: Station }) {
       animate="show"
       className="mt-3 space-y-3 border-t border-border pt-3"
     >
-      {st.decision?.reason && st.decision.level === displayDecisionLevel(st) && (!priceStale || !isTariffOrFreeClaim(st.decision.reason)) && (
+      {st.decision?.reason && st.decision.level === displayDecisionLevel(st) && (!priceStale || (!isTariffDecisionLabel(st.decision.label) && !isTariffOrFreeClaim(st.decision.reason))) && (
         <div className="text-xs text-muted">
           <span className="font-semibold uppercase tracking-wide">Why “{st.decision.label}”:</span>{' '}
           {st.decision.reason}
@@ -68,7 +81,7 @@ export function SourceProvenance({ st }: { st: Station }) {
         </div>
       )}
 
-      {details && (
+      {hasDetailsSection && details && (
         <section className="space-y-1.5 text-sm text-fg-soft" aria-label="Charger information">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Charger information</h3>
           {details.description && <p className="whitespace-pre-line">{details.description}</p>}
@@ -81,8 +94,8 @@ export function SourceProvenance({ st }: { st: Station }) {
               {publicWebUrl(contact.website) && <Ext href={contact.website}>Contact website</Ext>}
             </div>
           )}
-          {details.notes && details.notes.length > 0 && <ul className="list-disc space-y-1 pl-4">
-            {details.notes.map((note, index) => <li key={index}>{note}</li>)}
+          {detailNotes.length > 0 && <ul className="list-disc space-y-1 pl-4">
+            {detailNotes.map((note, index) => <li key={index}>{note}</li>)}
           </ul>}
           {publicWebUrl(details.source_url) && <div className="inline-flex min-h-11 items-center text-xs"><SourceLink st={st} url={details.source_url} name={details.source_name} scope="Information reference" /></div>}
         </section>
@@ -188,7 +201,7 @@ export function SourceProvenance({ st }: { st: Station }) {
                 transition={{ duration: 0.14, delay: Math.min(i, 6) * 0.025 }}
               >
                 <SourceLink st={st} url={s.url} name={s.name} scope="General reference" />
-                {s.evidence && <div className="mt-0.5 text-muted">{s.evidence}</div>}
+                {s.evidence && (!priceStale || !isTariffOrFreeClaim(s.evidence)) && <div className="mt-0.5 text-muted">{s.evidence}</div>}
                 {(s.attribution || s.license) && (
                   <div className="mt-0.5 text-muted">
                     {s.attribution ? <>Attribution: {s.attribution}</> : null}
