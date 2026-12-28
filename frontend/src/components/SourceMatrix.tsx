@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { SearchBar } from './SearchBar'
 import { FeedbackButton } from './FeedbackButton'
 import { useTheme } from '../hooks/useTheme'
@@ -30,11 +30,16 @@ function Clock({ label, value }: { label: string; value: string | null | undefin
   )
 }
 
-function CellDetail({ column, location, cell }: { column: MatrixColumn; location: MatrixLocation; cell: MatrixCell }) {
+function CellDetail({ id, column, location, cell }: { id: string; column: MatrixColumn; location: MatrixLocation; cell: MatrixCell }) {
   const fetch = column.last_fetch
+  const heading = useRef<HTMLHeadingElement>(null)
+  useLayoutEffect(() => {
+    // Reveal the selected source and its state without moving focus out of the grid.
+    heading.current?.scrollIntoView({ block: 'nearest' })
+  }, [column.id, location.id])
   return (
-    <section className="matrix-detail" aria-live="polite">
-      <h2>
+    <section id={id} className="matrix-detail" aria-labelledby={`${id}-title`} aria-live="polite">
+      <h2 ref={heading} id={`${id}-title`}>
         {column.label} · {location.name}
       </h2>
       <p className={`matrix-chip matrix-${cell.state}`}>{STATE_LABEL[cell.state]}</p>
@@ -91,11 +96,19 @@ function CellDetail({ column, location, cell }: { column: MatrixColumn; location
 }
 
 export function MatrixTable({ data }: { data: MatrixResponse }) {
+  const detailId = useId()
+  const opener = useRef<HTMLButtonElement | null>(null)
   const [selected, setSelected] = useState<{ location: string; column: string } | null>(null)
   const location = data.locations.find((item) => item.id === selected?.location)
   const column = data.columns.find((item) => item.id === selected?.column)
   return (
-    <>
+    <div onKeyDown={(event) => {
+      if (event.key === 'Escape' && selected) {
+        event.stopPropagation()
+        setSelected(null)
+        opener.current?.focus()
+      }
+    }}>
       <div className="matrix-scroll" role="region" aria-label="Location by source coverage" tabIndex={0}>
         <table className="matrix-table">
           <thead>
@@ -127,7 +140,11 @@ export function MatrixTable({ data }: { data: MatrixResponse }) {
                         className={`matrix-cell matrix-${cell.state}${active ? ' is-active' : ''}`}
                         aria-label={`${col.label}: ${STATE_LABEL[cell.state]} at ${loc.name}`}
                         aria-pressed={active}
-                        onClick={() => setSelected({ location: loc.id, column: col.id })}
+                        aria-controls={active ? detailId : undefined}
+                        onClick={(event) => {
+                          opener.current = event.currentTarget
+                          setSelected(active ? null : { location: loc.id, column: col.id })
+                        }}
                       />
                     </td>
                   )
@@ -137,8 +154,8 @@ export function MatrixTable({ data }: { data: MatrixResponse }) {
           </tbody>
         </table>
       </div>
-      {location && column && <CellDetail column={column} location={location} cell={location.cells[column.id]} />}
-    </>
+      {location && column && <CellDetail id={detailId} column={column} location={location} cell={location.cells[column.id]} />}
+    </div>
   )
 }
 

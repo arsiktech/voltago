@@ -176,6 +176,7 @@ button.matrix-cell { width: 44px; height: 44px; }
 .matrix-detail h2 {
   font-size: 1.05rem;
   margin: 0 0 8px;
+  scroll-margin-block-end: 4rem;
 }
 
 .matrix-detail dl {

@@ -105,6 +105,21 @@ const chromePath = process.env.VOLTA_QA_CHROME;
     await page.getByText(/No charging locations are known/).waitFor();
     assert.equal(await address.inputValue(), 'District 1');
     assert.equal(coverageRequests, 1);
+    await page.route('**/api/location-sources?**', route => route.fulfill({ json: {
+      columns: [{ id: 'grid', label: 'Luma Grid' }],
+      locations: Array.from({ length: 20 }, (_, i) => ({
+        id: String(i), name: `Quay ${i}`, cells: { grid: { state: 'listed', entries: [{ url: 'https://example.org/details' }] } },
+      })),
+    } }));
+    await page.getByLabel('Search radius').selectOption('5');
+    const cell = page.getByRole('button', { name: 'Luma Grid: Listed at Quay 0', exact: true });
+    await cell.click();
+    const evidence = page.getByRole('region', { name: 'Luma Grid · Quay 0' });
+    await evidence.waitFor();
+    assert(await evidence.getByRole('heading').evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
+    await evidence.getByRole('link').press('Escape');
+    assert(await cell.evaluate(el => el === document.activeElement));
+    assert.equal(await cell.getAttribute('aria-pressed'), 'false');
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ ok: true, typedCity: 'Valencia', rapidTypingRequests: 1, staleSelectionBlocked: true, clearCancelsLookup: true }));
   } finally {
