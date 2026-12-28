@@ -399,6 +399,7 @@ export default function App() {
   const explicitAreaIntentAt = useRef(0)
   const listRef = useRef<HTMLDivElement>(null)
   const headingRef = useRef<HTMLDivElement>(null)
+  const countRef = useRef<HTMLHeadingElement>(null)
   const statusRef = useRef<HTMLDivElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
   const [scrolled, setScrolled] = useState(false)
@@ -586,10 +587,16 @@ export default function App() {
     setSelectedId(null)
   }
   const coverage = effectiveData?.meta?.coverage
-  const liveReady = (effectiveData?.stations || []).filter(isRouteReady).length
-  const leadCount = effectiveData?.leads?.length || 0
+  // Announce the same scope as the visible count, including filters and Saved.
+  const visibleRows = showSaved ? (signedIn ? savedInResults : []) : panelRows
+  const liveReady = visibleRows.filter(isRouteReady).length
+  const leadCount = visibleRows.filter(row => row.lead).length
 
   const toggleFilter = (k: FilterKey) => setFilters((f) => ({ ...f, [k]: !f[k] }))
+  const recoverFilters = (changes: Partial<Filters>) => {
+    setFilters(current => ({ ...current, ...changes }))
+    countRef.current?.focus()
+  }
 
   const updated = query.dataUpdatedAt ? ageText(new Date(query.dataUpdatedAt).toISOString()) : ''
   const trustStatus = statusTrustSummary({
@@ -764,7 +771,7 @@ export default function App() {
         {!savedInResults.length && saved.length > savedMissing.length && (
           <div className="card p-4 text-sm">
             No saved chargers match these filters.
-            <button type="button" className="ml-2 min-h-11 underline" onClick={() => setFilters(DEFAULT_FILTERS)}>Clear filters</button>
+            <button type="button" className="ml-2 min-h-11 underline" onClick={() => recoverFilters(DEFAULT_FILTERS)}>Clear filters</button>
           </div>
         )}
         {savedInResults.length > 0 && (
@@ -817,7 +824,10 @@ export default function App() {
         <p className="text-sm font-semibold text-fg">Couldn&apos;t reach the live source</p>
         <p className="mt-1 text-xs text-muted">{publicTransportErrorMessage(query.error)}</p>
         <motion.button
-          onClick={() => query.refetch()}
+          onClick={() => {
+            countRef.current?.focus()
+            void query.refetch()
+          }}
           whileTap={reduceMotion ? undefined : { scale: 0.96 }}
           transition={pressSpring}
           className="mt-3 min-h-11 rounded-xl bg-brand px-5 text-sm font-semibold text-brand-contrast transition-colors hover:bg-brand-strong"
@@ -840,9 +850,10 @@ export default function App() {
           {overview ? 'No chargers match these filters' : 'No charger nearby yet'}
         </p>
         <p className="mt-1 text-xs text-muted">
-          {overview
-            ? 'Change a filter to see more chargers.'
-            : 'Include saved chargers or search a wider area.'}
+          {filters.available
+            ? 'Open now requires live availability. Show all leads and Broaden price turn it off.'
+            : overview ? 'Change a filter or search another place.'
+            : 'Search a wider area or change a filter above.'}
         </p>
         <div className="mt-3 flex flex-wrap justify-center gap-2">
           {!overview && origin && (
@@ -850,6 +861,7 @@ export default function App() {
               onClick={() => {
                 claimSearchArea()
                 geo.cancel()
+                countRef.current?.focus()
                 const bbox = widerBoxAround(origin.coords, committedBbox)
                 setOverview(!isLiveBbox(bbox))
                 setCommittedBbox(bbox)
@@ -865,19 +877,21 @@ export default function App() {
           <motion.button
             // "available" must clear too: leads are never live-available, so leaving Open now
             // on would keep the list empty and strand the driver (found by qa_driver_readiness).
-            onClick={() => setFilters((f) => ({ ...f, leads: true, verified: false, parking: false, available: false }))}
+            disabled={filters.leads && !filters.verified && !filters.parking && !filters.available}
+            onClick={() => recoverFilters({ leads: true, verified: false, parking: false, available: false })}
             whileTap={reduceMotion ? undefined : { scale: 0.96 }}
             transition={pressSpring}
-            className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong"
+            className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong disabled:cursor-default disabled:opacity-50"
           >
             Show all leads
           </motion.button>
           <motion.button
             // Clear both the chosen tariff cap and live-only constraint for recovery.
-            onClick={() => setFilters((f) => ({ ...f, maxPrice: null, available: false }))}
+            disabled={filters.maxPrice === null && !filters.available}
+            onClick={() => recoverFilters({ maxPrice: null, available: false })}
             whileTap={reduceMotion ? undefined : { scale: 0.96 }}
             transition={pressSpring}
-            className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong"
+            className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong disabled:cursor-default disabled:opacity-50"
           >
             Broaden price
           </motion.button>
@@ -1056,6 +1070,7 @@ export default function App() {
         <div
           ref={listRef}
           data-result-scroller
+          style={{ scrollPaddingTop: listOffsets.heading }}
           className="result-scroller relative min-h-0 flex-1 overflow-y-auto"
           onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 2)}
           // On a phone, reading down the list means the driver wants the list: raise the
@@ -1067,8 +1082,8 @@ export default function App() {
         >
           <div ref={headingRef} className="results-heading" data-scrolled={scrolled || undefined}>
             <div className="min-w-0">
-              <p className="text-xs text-muted" data-search-area>{showSaved ? 'Saved chargers' : placeLabel}</p>
-              <h1 className="mt-0.5 text-lg font-semibold">
+              <p className="line-clamp-2 text-xs text-muted [overflow-wrap:anywhere]" data-search-area>{showSaved ? 'Saved chargers' : placeLabel}</p>
+              <h1 ref={countRef} tabIndex={-1} aria-live="polite" aria-atomic="true" className="mt-0.5 text-lg font-semibold">
                 {showSaved && !signedIn ? 'Saved' : (
                   <>
                     <CountSwap value={showSaved ? savedInResults.length + savedMissing.length : panelRows.length} className="tabular-nums" />{' '}

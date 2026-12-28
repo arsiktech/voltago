@@ -643,7 +643,11 @@
   .discovery-search { padding: 20px 20px 16px; }
 }
 @media (max-width: 767px) {
-  :root { --header-height: 60px; --page-gutter: 16px; --mobile-sheet-top: min(58dvh, calc(100dvh - 300px)); }
+  :root { --header-height: 60px; --page-gutter: 16px; --mobile-sheet-top: max(var(--header-height), min(58dvh, 100dvh - 352px)); }
+  /* Leave the same room for results when the active filter row appears. */
+  .discovery-app:has(.filter-summary) {
+    --mobile-sheet-top: max(var(--header-height), min(58dvh - 48px, 100dvh - 400px));
+  }
   .app-header { gap: 12px; }
   .app-header:has(.feedback-button) { gap: 8px; }
   .app-header:has(.feedback-button) .brand-lockup span { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }

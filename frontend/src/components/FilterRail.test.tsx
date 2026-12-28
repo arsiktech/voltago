@@ -44,6 +44,7 @@ describe('progressive filter controls', () => {
     const { rail, dialog } = renderFilters({ leads: false })
     expect(rail).toContain('1 more filter changed')
     expect(rail).toContain('1 filter changed')
+    expect(rail).toContain('aria-label="Remove No leads filter"')
     expect(rail).toContain('aria-label="Clear all filters"')
     expect(dialog).not.toContain('aria-label="Clear all filters" disabled=""')
     expect(dialog.match(/aria-pressed="true"/g)).toHaveLength(1)
@@ -53,6 +54,9 @@ describe('progressive filter controls', () => {
     const { rail } = renderFilters({ maxPrice: 0.4, fast: true, verified: true })
     expect(rail).toContain('2 more filters changed')
     expect(rail).toContain('3 filters changed')
+    expect(rail).toContain('aria-label="Remove Fast filter"')
+    expect(rail).toContain('aria-label="Remove Source checked filter"')
+    expect(rail).not.toContain('Remove Open now')
     expect(rail).toContain('≤ €0.40/kWh')
   })
   it('announces an arbitrary chosen cap and free-only mode', () => {
