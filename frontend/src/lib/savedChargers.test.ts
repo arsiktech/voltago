@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { changeSaved, readSaved, readSignedIn, savedAbsenceText, savedResults, toggleSaved, writeSaved, writeSignedIn, type SavedCharger } from './savedChargers'
+import { changeSaved, readSaved, readSignedIn, savedAbsenceText, savedCards, savedResults, toggleSaved, writeSaved, writeSignedIn, type SavedCharger } from './savedChargers'
+import { DEFAULT_FILTERS, hasLiveStatus, isRouteReady } from './format'
+import { stationPrice } from './stationPresentation'
+import type { Station } from '../types'
 
 function memory(): Storage {
   const data = new Map<string, string>()
@@ -16,6 +19,39 @@ function memory(): Storage {
 const charger = (id: string, name = id): SavedCharger => ({ id, name, city: 'Valencia' })
 
 describe('saved chargers', () => {
+  const island: Station = { id: 'island', name: 'Cove', lat: 39.58, lon: 2.55, price_min: 0.47,
+    verification: { price_verified: true, live_verified: true }, available: 2, distance_km: 1,
+    decision: { level: 'go', label: 'Go now', reason: 'Two available' } }
+  const nearby: Station = { ...island, id: 'nearby', name: 'Quay', lon: -3.4 }
+  const inArea = (row: Station) => row.id === nearby.id
+
+  it('keeps an outside summary with its verified price and no live or distance claim', () => {
+    const saved = [charger('island'), charger('nearby'), charger('absent')]
+    const known = new Map([['island', island], ['nearby', nearby]])
+    const view = savedCards(saved, [nearby], known, [], inArea, DEFAULT_FILTERS, true)
+    expect(view.rows.map(row => row.id)).toEqual(['island', 'nearby'])
+    expect(view.outsideIds).toEqual(new Set(['island']))
+    expect(view.missing).toEqual([charger('absent')])
+    expect(view.rows[1]).toBe(nearby)
+    expect(stationPrice(view.rows[0])).toMatchObject({ label: 'Charging price', value: '€0.47 /kWh' })
+    expect(hasLiveStatus(view.rows[0])).toBe(false)
+    expect(isRouteReady(view.rows[0])).toBe(false)
+    expect(view.rows[0].distance_km).toBeUndefined()
+    expect(isRouteReady(island)).toBe(true)
+    expect(savedCards(saved, [nearby], known, [], inArea, DEFAULT_FILTERS, false).rows[0]).toBe(nearby)
+  })
+
+  it('keeps filters in force even when the directory restores an omitted row', () => {
+    const restored = { ...island, price_min: 0, pricing: [{ hours_unpublished: true }], current_price_min: null }
+    const show = (station: Station, filters = DEFAULT_FILTERS) =>
+      savedCards([charger('island')], [], new Map(), [station], inArea, filters, true)
+    expect(stationPrice(show(restored).rows[0]).value).toBe('Unknown')
+    for (const filters of [{ available: true }, { maxPrice: 0 }, { leads: false }]) {
+      expect(show(restored, { ...DEFAULT_FILTERS, ...filters })).toMatchObject({ rows: [], missing: [] })
+    }
+    expect(show({ ...island, cache_stale: true }, { ...DEFAULT_FILTERS, maxPrice: 0.5 }).rows).toEqual([])
+  })
+
   it('supports recent saves and optional filtered finder order without changing storage', () => {
     const saved = [charger('lead'), charger('absent'), charger('live')]
     const results = [charger('live'), charger('other'), charger('lead')]

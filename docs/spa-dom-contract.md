@@ -172,7 +172,13 @@ using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
 - Multiple saved results offer `Sort saved chargers`. Recently saved is the
   default. Finder order follows the filtered list, with nearer results first
   within each nearby evidence tier.
-  This changes presentation only. The stored order and listing query stay independent.
+  This changes presentation only. The stored order stays independent.
+- A saved charger outside the selected area keeps its card, Maps, Details and
+  Remove actions. `Outside current search area` identifies it. It cannot grant
+  live status, change the finder, create a map pin or become the closest route.
+  Active filters still apply. The card uses the existing summary when present.
+  Only missing IDs go to `/api/saved-chargers` in batches of up to 25, with no
+  coordinates. Missing catalogue rows keep the listing notice and Remove.
 
 ## Station list (virtualized)
 - Scroll container: `[data-result-scroller]` inside the panel (the dialog scrolls separately). Items are absolutely

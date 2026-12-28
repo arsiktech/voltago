@@ -17,6 +17,88 @@ const station = {
   sources: [{ name: 'QA source', url: 'https://example.com/source', license: 'CC BY 4.0', attribution: 'QA attribution' }],
 };
 
+async function savedAcrossRegions(browser) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true,
+    hasTouch: true, reducedMotion: 'reduce', serviceWorkers: 'block' });
+  const page = await context.newPage();
+  page.setDefaultTimeout(7500);
+  const island = { ...station, id: 'qa:cove', name: 'Mica Cove', lat: 39.58, lon: 2.55,
+    price_min: 0.47, verification: { price_verified: true, location_verified: true },
+    parking: { label: 'Paid parking', paid: true, cost_hint: '€2/hour' }, detail_snapshot: snapshot };
+  const requests = [];
+  let includeIsland = true;
+  let fail = true;
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'geolocation', { configurable: true, value: {
+      getCurrentPosition(_success, error) { error({ code: 1 }); },
+    } });
+  });
+  await installDeterministicBasemap(page);
+  await page.route('**/api/**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/chargers') {
+      assert.equal(url.searchParams.get('overview'), 'true');
+      return route.fulfill({ json: { stations: [], leads: includeIsland ? [station, island] : [station] } });
+    }
+    if (url.pathname === '/api/saved-chargers') {
+      requests.push([...url.searchParams]);
+      return fail ? route.fulfill({ status: 503, json: {} })
+        : route.fulfill({ json: { snapshot, stations: [island], leads: [] } });
+    }
+    if (url.pathname === '/api/station') {
+      assert.equal(url.searchParams.get('id'), island.id);
+      return route.fulfill({ json: { snapshot, station: { ...island,
+        source_details: { description: 'Entrance beside the pier.' } } } });
+    }
+    return route.fulfill({ json: { chargers: {} } });
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const card = page.locator('[data-station="qa:cove"]');
+  await page.goto(baseUrl);
+  await button('Balearic Islands').tap();
+  await button('Show full charger list').tap();
+  await card.locator('[data-save-charger]').tap();
+  await card.locator('[data-save-charger][aria-pressed=true]').waitFor();
+  await button('Show map and chargers').tap();
+  await button('Mainland').tap();
+  await page.locator('[data-station="qa:detail"]').waitFor();
+  assert.equal(await card.count(), 0, 'Mainland finder must still exclude the island');
+  await button('Show full charger list').tap();
+  await button('Saved').tap();
+  await card.getByText('Outside current search area', { exact: true }).waitFor();
+  assert.deepEqual(requests, [], 'an available summary needs no extra lookup');
+  assert.match(await card.innerText(), /€0\.47/);
+  assert.match(await card.innerText(), /€2\/hour/);
+  const maps = card.getByRole('link', { name: 'Open Mica Cove in Maps' });
+  assert.equal(new URL(await maps.getAttribute('href')).searchParams.get('query'), '39.58,2.55');
+  const details = button('Source details for Mica Cove');
+  await details.press('Enter');
+  await card.getByText('Entrance beside the pier.').waitFor();
+  await details.press('Escape');
+
+  // A capped overview can omit the saved ID entirely, including after reload.
+  includeIsland = false;
+  await page.reload();
+  await page.locator('[data-station="qa:detail"]').waitFor();
+  assert.deepEqual(requests, []);
+  await button('Saved').tap();
+  await button('Retry saved chargers').waitFor();
+  assert.equal(await card.count(), 0);
+  fail = false;
+  await button('Retry saved chargers').tap();
+  await card.getByText('Outside current search area', { exact: true }).waitFor();
+  assert.deepEqual(requests, [[['ids', island.id]], [['ids', island.id]]]);
+  assert.match(await card.innerText(), /€0\.47/);
+  assert.match(await card.innerText(), /Not live/);
+  await maps.waitFor();
+  await details.press('Enter');
+  await card.getByText('Entrance beside the pier.').waitFor();
+  await details.press('Escape');
+  await button('Remove Mica Cove').tap();
+  await page.getByText('No saved chargers', { exact: true }).waitFor();
+  await context.close();
+}
+
 (async () => {
   const browser = await chromium.launch({ headless: true, ...(chromePath ? { executablePath: chromePath } : {}) });
   try {
@@ -107,6 +189,7 @@ const station = {
     await blockedPage.getByText('Details could not load. Check your connection and reload the page, or use the source link above.').waitFor();
     await blockedPage.getByRole('link', { name: `Open ${station.name} in Maps` }).waitFor();
     await blocked.close();
-    console.log(JSON.stringify({ ok: true, deferred: true, loading: true, retry: true, snapshotRefresh: true, offline: true, chunkFailureKeepsCard: true }));
+    await savedAcrossRegions(browser);
+    console.log(JSON.stringify({ ok: true, deferred: true, loading: true, retry: true, snapshotRefresh: true, offline: true, chunkFailureKeepsCard: true, savedAcrossRegions: true }));
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

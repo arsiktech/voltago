@@ -199,6 +199,7 @@ function StationCardBase({
   animateIn = true,
   signedIn = false,
   saved = false,
+  outsideArea = false,
   onSave,
 }: {
   st: Station
@@ -208,6 +209,7 @@ function StationCardBase({
   animateIn?: boolean
   signedIn?: boolean
   saved?: boolean
+  outsideArea?: boolean
   onSave?: (station: Station) => void
 }) {
   const reduceMotion = useReducedMotion()
@@ -224,8 +226,10 @@ function StationCardBase({
   const googleMaps = googleMapsLink(st)
   const formattedPrice = priceText(st)
   const priceInfo = stationPrice(st)
-  const price = formattedPrice === '—' ? priceInfo.value : formattedPrice
-  const unit = priceUnit(st)
+  const staleSavedPrice = outsideArea && st.cache_stale
+  const price = staleSavedPrice ? 'Unknown' : formattedPrice === '—' ? priceInfo.value : formattedPrice
+  const unit = staleSavedPrice ? '' : priceUnit(st)
+  const saveAction = outsideArea ? 'Remove' : saved ? 'Saved' : 'Save'
   const actionClass =
     'inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand'
   const primaryActionClass = `${actionClass} flex-1 bg-brand text-brand-contrast hover:bg-brand-strong`
@@ -280,18 +284,23 @@ function StationCardBase({
           : undefined
       }
     >
+      {outsideArea && (
+        <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold text-fg-soft">
+          <MapPin size={14} aria-hidden="true" /> Outside current search area
+        </p>
+      )}
       <div
-        role="button"
+        role={outsideArea ? undefined : 'button'}
         aria-current={selected ? 'true' : undefined}
-        tabIndex={0}
-        onClick={() => onSelect?.(st.id)}
-        onKeyDown={(e) => {
+        tabIndex={outsideArea ? undefined : 0}
+        onClick={outsideArea ? undefined : () => onSelect?.(st.id)}
+        onKeyDown={outsideArea ? undefined : (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             onSelect?.(st.id)
           }
         }}
-        className="relative z-10 cursor-pointer rounded-lg focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand"
+        className={`relative z-10 rounded-lg focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand ${outsideArea ? '' : 'cursor-pointer'}`}
       >
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
@@ -305,7 +314,7 @@ function StationCardBase({
             )}
           </div>
           <div className="max-w-[44%] flex-none text-right">
-            <span className="block text-[11px] font-medium text-muted">{priceInfo.label}</span>
+            <span className="block text-[11px] font-medium text-muted">{staleSavedPrice ? 'Charging price' : priceInfo.label}</span>
             <span className="relative mt-0.5 inline-grid min-h-7 overflow-hidden align-baseline">
               <AnimatePresence initial={false} mode="popLayout">
                 <motion.span
@@ -358,7 +367,7 @@ function StationCardBase({
             </motion.span>
           )}
           {st.distance_km != null && st.drive_eta_min_est == null && <span data-distance={distanceText(st.distance_km)}><Fact icon={Navigation}>{distanceText(st.distance_km)}</Fact></span>}
-          {st.distance_km == null && (
+          {st.distance_km == null && !outsideArea && (
             <motion.span custom={0} variants={staggerList(Boolean(reduceMotion), 4)}>
               <Fact icon={Navigation}>Locate to see ETA</Fact>
             </motion.span>
@@ -390,14 +399,14 @@ function StationCardBase({
           <button
             type="button"
             data-save-charger={st.id}
-            aria-pressed={signedIn ? saved : undefined}
-            aria-label={signedIn ? `${saved ? 'Saved' : 'Save'} ${stationTitle(st)}` : `Sign in to save ${stationTitle(st)}`}
+            aria-pressed={signedIn && !outsideArea ? saved : undefined}
+            aria-label={`${signedIn ? saveAction : 'Sign in to save'} ${stationTitle(st)}`}
             aria-description={saved && signedIn ? 'Activate to remove from Saved.' : 'Saved in this browser only. No account is created.'}
             title={saved && signedIn ? 'Remove from Saved' : 'Save in this browser only. No account is created.'}
             onClick={event => { if (event.detail <= 1) onSave(st) }}
             className={`${secondaryActionClass} aria-pressed:border-brand aria-pressed:bg-brand aria-pressed:text-brand-contrast`}
           >
-            {signedIn ? (saved ? 'Saved' : 'Save') : 'Sign in to save'}
+            {signedIn ? saveAction : 'Sign in to save'}
           </button>
         )}
         <motion.button

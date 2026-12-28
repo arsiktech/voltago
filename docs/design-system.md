@@ -32,7 +32,7 @@ made. Use them for history and evidence, and this file for the current rules.
 2. **Green means go.** Green is a promise that a charger is available now. Buttons,
    selected filters, focus rings and decoration never use it.
 3. **Answer the driver's question first.** Order of attention: can I charge here now,
-   what does charging cost, what does parking cost, where is it. Nearby results prioritize evidence, then distance.
+   what does charging cost, what does parking cost, where is it. Nearby results prioritize live availability, then distance.
 4. **Fewest taps wins.** Every extra tap, dialog or screen has to earn its place. See
    section 9.
 5. **A calm instrument.** Neutral surfaces, opaque content, borders before shadows. No

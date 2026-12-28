@@ -2,7 +2,7 @@ import { Component, Suspense, lazy, useCallback, useEffect, useLayoutEffect, use
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { ChevronDown, LocateFixed, Moon, RefreshCw, Search, Sun, ArrowUpRight, List, Map as MapIcon } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
-import { chargerListingQueryOptions, publicTransportErrorMessage, useChargers } from './lib/api'
+import { chargerListingQueryOptions, publicTransportErrorMessage, savedCatalogueQueryOptions, useChargers } from './lib/api'
 import { discoveryRows, readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
 import { boxAround, containsCoordinate, isLiveBbox, normalizeBbox, widerBoxAround } from './lib/geo'
 import {
@@ -28,7 +28,7 @@ import {
   readSaved,
   readSignedIn,
   savedAbsenceText,
-  savedResults,
+  savedCards,
   savedStorageChanged,
   writeSaved,
   writeSignedIn,
@@ -590,26 +590,43 @@ export default function App() {
       : listRows,
     [listRows, selectedRow],
   )
-  const savedInResults = useMemo(
-    () => showSaved && signedIn ? savedResults(panelRows, saved, newestFirst) : [],
-    [showSaved, signedIn, panelRows, saved, newestFirst],
-  )
-  const { savedMissing, listingIds } = useMemo(() => {
-    if (!showSaved || !signedIn) return { savedMissing: [], listingIds: [] }
-    const known = new Map(allRows.map(station => [station.id, station]))
-    const listingIds: string[] = []
-    const savedMissing = saved.filter(item => {
-      if (item.id === selectedRow?.id) return false
-      const station = known.get(item.id)
-      // Out-of-area saves stay removable without sending extra IDs to the service.
-      if (station) return !inRegion(station) || !inViewport(station, listScopeBbox)
-      listingIds.push(item.id)
-      return true
-    })
-    return { savedMissing, listingIds }
-  }, [showSaved, signedIn, allRows, saved, selectedRow, inRegion, listScopeBbox])
+  const cachedSummary = query.isPlaceholderData || effectiveData?.cache?.stale === true ||
+    effectiveData?.cache?.offline === true || effectiveData?.meta?.offline === true
+  const { known, lookupIds } = useMemo(() => {
+    const known = new Map<string, Station>()
+    if (!showSaved || !signedIn) return { known, lookupIds: [] }
+    // The Mainland payload can include island summaries that the finder excludes.
+    // Reuse those rows without sending their IDs to the server.
+    for (const row of allRows) {
+      if (savedIds.has(row.id)) known.set(row.id, cachedSummary ? { ...row, cache_stale: true } : row)
+    }
+    if (selectedRow && !known.has(selectedRow.id)) known.set(selectedRow.id, selectedRow)
+    // The fixed directory may already have the saved station even when the
+    // regional payload doesn't. Do not reuse expired prices from a cached copy.
+    const cachedDirectory = catalogue.isError || catalogue.isPaused || catalogue.data?.cache?.stale
+    for (const row of catalogue.data?.leads ?? []) {
+      if (!savedIds.has(row.id) || known.has(row.id)) continue
+      if (!inRegion(row) || !inViewport(row, listScopeBbox)) {
+        known.set(row.id, cachedDirectory ? { ...row, cache_stale: true } : row)
+      }
+    }
+    return { known, lookupIds: saved.filter(item => !known.has(item.id)).map(item => item.id) }
+  }, [showSaved, signedIn, allRows, saved, savedIds, selectedRow, cachedSummary, catalogue.data,
+    catalogue.isError, catalogue.isPaused, inRegion, listScopeBbox])
+  const savedCatalogue = useQuery(savedCatalogueQueryOptions(lookupIds))
+  const { rows: savedInResults, missing: savedMissing, outsideIds } = useMemo(() => {
+    if (!showSaved || !signedIn) return { rows: [], missing: [], outsideIds: new Set<string>() }
+    const catalogueRows = savedCatalogue.data ?? []
+    // Keep an open disclosure mounted across a snapshot refresh without using
+    // the old price or treating a failed response as current.
+    const current = savedCatalogue.isSuccess && savedCatalogue.fetchStatus === 'idle'
+    const summaries = current ? catalogueRows : catalogueRows.map(row => ({ ...row, cache_stale: true }))
+    return savedCards(saved, panelRows, known, summaries,
+      station => inRegion(station) && inViewport(station, listScopeBbox), filters, newestFirst)
+  }, [showSaved, signedIn, saved, panelRows, known, savedCatalogue.data, savedCatalogue.isSuccess,
+    savedCatalogue.fetchStatus, inRegion, listScopeBbox, filters, newestFirst])
   const visibleSavedCount = savedInResults.length + savedMissing.length
-  const savedListing = useQuery(chargerListingQueryOptions(listingIds))
+  const savedListing = useQuery(chargerListingQueryOptions(savedCatalogue.isFetching ? [] : savedMissing.map(item => item.id)))
   // Clear before committing the panel/map; retaining an invalid ID would revive
   // an old selection if a filter or later response makes that station reappear.
   if (selectedId && !selectedRow && !(showSaved ? savedInResults : listRows).some(row => row.id === selectedId)) {
@@ -818,6 +835,7 @@ export default function App() {
         {savedInResults.length > 0 && (
           <StationList
             rows={savedInResults}
+            outsideIds={outsideIds}
             selectedId={selectedId}
             onSelect={onStationSelect}
             scrollRef={listRef}
@@ -834,7 +852,9 @@ export default function App() {
                 <li key={item.id} className="card p-4">
                   <p className="text-base font-semibold text-fg">{name}</p>
                   {item.city && <p className="mt-1 text-xs text-muted">{item.city}</p>}
-                  <p className="mt-1 text-xs text-muted">{savedAbsenceText(savedListing.data?.[item.id])}</p>
+                  <p className="mt-1 text-xs text-muted">
+                    {savedCatalogue.isFetching ? 'Checking the charger directory…' : savedAbsenceText(savedListing.data?.[item.id])}
+                  </p>
                   <button
                     type="button"
                     onClick={() => {
@@ -1149,13 +1169,26 @@ export default function App() {
                 Saved
               </button>
               <ViewToggle expanded={fullList} onChange={setFullList} />
-              <IconButton label={overview ? 'Refresh known charger leads' : 'Refresh live data'} onClick={() => query.refetch()}>
+              <IconButton label={overview ? 'Refresh known charger leads' : 'Refresh live data'} onClick={() => {
+                void query.refetch()
+                if (savedCatalogue.isEnabled) void savedCatalogue.refetch()
+              }}>
                 <RefreshCw size={16} className={query.isFetching ? 'animate-spin' : ''} />
               </IconButton>
             </div>
           </div>
 
           <div ref={statusRef} className="discovery-status space-y-2">
+            {showSaved && savedCatalogue.isEnabled && (savedCatalogue.isError || savedCatalogue.isPaused) && (
+              <div role="status" className="flex items-center justify-between gap-2 text-xs text-muted">
+                <span>Some saved charger details are unavailable.</span>
+                <button type="button" className="min-h-11 shrink-0 font-semibold text-fg underline"
+                  onClick={() => {
+                    countRef.current?.focus()
+                    void savedCatalogue.refetch()
+                  }}>Retry saved chargers</button>
+              </div>
+            )}
             {showSaved && savedInResults.length > 1 && (
               <label className="flex items-center justify-between gap-2 text-xs font-medium text-fg-soft">
                 Sort saved chargers
