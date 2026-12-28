@@ -300,8 +300,16 @@ function LoadingCards() {
 function DataHonestyDisclosure() {
   const reduceMotion = useReducedMotion()
   const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
   return (
-    <div className="data-honesty flex-none border-t border-border px-6 py-1 text-xs text-muted">
+    <div className="data-honesty max-h-[55%] flex-none overflow-y-auto overscroll-contain border-t border-border px-6 py-1 text-xs text-muted"
+      onKeyDown={(event) => {
+        if (open && event.key === 'Escape') {
+          event.stopPropagation()
+          setOpen(false)
+          trigger.current?.focus()
+        }
+      }}>
       <div className="flex flex-wrap items-center justify-between gap-x-4">
         <AgentConnection />
         <a
@@ -312,6 +320,7 @@ function DataHonestyDisclosure() {
           <ArrowUpRight size={14} aria-hidden="true" />
         </a>
         <motion.button
+          ref={trigger}
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}

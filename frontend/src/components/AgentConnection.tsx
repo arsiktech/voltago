@@ -1,4 +1,4 @@
-import { useId, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 import prompt from '../../../contracts/agent_connection_prompt.txt?raw'
 
@@ -7,7 +7,13 @@ const setupPrompt = prompt.trim()
 /** Copy setup in one tap; the receiving AI completes the connection. */
 export function AgentConnection() {
   const id = useId()
+  const copyRef = useRef<HTMLButtonElement>(null)
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle')
+
+  function closeManualCopy() {
+    setCopyStatus('idle')
+    copyRef.current?.focus()
+  }
 
   async function copyPrompt() {
     setCopyStatus('copying')
@@ -21,6 +27,7 @@ export function AgentConnection() {
 
   return <>
     <button
+      ref={copyRef}
       type="button"
       onClick={copyPrompt}
       disabled={copyStatus === 'copying'}
@@ -39,8 +46,18 @@ export function AgentConnection() {
     <span role="status" className="sr-only">
       {copyStatus === 'copied' ? 'Prompt copied. Paste it into ChatGPT, Claude, Grok or your AI agent.' : ''}
     </span>
-    {copyStatus === 'failed' && <div className="order-last w-full pb-3 text-xs text-muted">
-      <p role="status" id={id + '-error'} className="mb-2">Couldn’t copy automatically. Select the prompt below and copy it.</p>
+    {copyStatus === 'failed' && <div className="order-last w-full pb-3 text-xs text-muted"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.stopPropagation()
+          closeManualCopy()
+        }
+      }}>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <p role="status" id={id + '-error'}>Couldn’t copy automatically. Select the prompt below and copy it.</p>
+        <button type="button" className="min-h-11 min-w-11 font-semibold text-fg underline"
+          aria-label="Close manual copy" onClick={closeManualCopy}>Close</button>
+      </div>
       <textarea
         readOnly
         aria-label="AI setup prompt"
