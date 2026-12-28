@@ -250,6 +250,21 @@ def _hardware_quality(record: dict) -> tuple:
             sum(c.get("power_kw") is not None for c in connectors), bool(record.get("max_power_kw")))
 
 
+def _contribution_matches_site(old: dict, contribution: dict, parser, engine) -> bool:
+    detail = contribution.get("raw", {}).get("detail")
+    if not detail:
+        return False
+    same_site, site_reason = parser.page_identity_matches(old, detail)
+    displacement = engine._dist_km(old, contribution)
+    same_marker_position = (
+        _canarias(old) and displacement <= .05
+        and site_reason not in {"detail_floor_conflict", "detail_explicit_coordinate_conflict"}
+    )
+    if displacement > .25:
+        return False
+    return bool(same_site or same_marker_position)
+
+
 def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, dict]:
     """Replace only the pre-existing source contribution, preserving all identities."""
     from importlib import import_module
@@ -278,26 +293,21 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
     report = {"markers": len(fresh), "recipients": len(grouped), "changed": 0, "primary_identity_held": []}
     for index, contributions in grouped.items():
         old = rows[index]
-        # Two old aliases of one marker do not represent extra sockets.
-        record = max(contributions, key=lambda r: ("detail" in r.get("raw", {}), _hardware_quality(r)))
-        detail = record.get("raw", {}).get("detail")
-        if not detail:
+        with_detail = [c for c in contributions if c.get("raw", {}).get("detail")]
+        if not with_detail:
             continue
-        same_site, site_reason = parser.page_identity_matches(old, detail)
-        # Old GeoJSON names sometimes describe a different geocoder label, while
-        # the popup has the correct site. A stable marker at the same position
-        # can update that display label, after page→popup identity was checked.
-        displacement = engine._dist_km(old, record)
-        same_marker_position = (_canarias(old) and displacement <= .05
-                                and site_reason not in {"detail_floor_conflict", "detail_explicit_coordinate_conflict"})
-        if displacement > .25:
-            same_site = same_marker_position = False
-        if not same_site and not same_marker_position:
+        matched_contributions = [c for c in with_detail if _contribution_matches_site(old, c, parser, engine)]
+        if not matched_contributions:
             report["primary_identity_held"].append(old["id"])
             continue
+        # Two old aliases of one marker do not represent extra sockets.
+        # Select hardware/tariff metadata from the richest identity-matched contribution,
+        # while unioning physical site restrictions from EVERY identity-matched contribution.
+        record = max(matched_contributions, key=lambda r: ("detail" in r.get("raw", {}), _hardware_quality(r)))
+        detail = record["raw"]["detail"]
         new = copy.deepcopy(old)
         refreshed_sources = {s.get("url", "").rstrip("/"): s
-                             for contribution in contributions if contribution.get("raw", {}).get("detail")
+                             for contribution in matched_contributions
                              for s in contribution["sources"]}
         new["sources"] = [copy.deepcopy(refreshed_sources.pop(str(s.get("url", "")).rstrip("/"), s))
                           if _canarias(s) else s for s in new.get("sources", [])]
@@ -374,22 +384,39 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
         if _canarias(old):
             new["insight"] = record["sources"][0]["evidence"]
         new["source_count"] = len(new["sources"])
-        detail_fetch = record.get("raw", {}).get("detail_fetch") or {}
-        detail_stale = bool((detail_fetch.get("cache") or {}).get("stale")) if isinstance(detail_fetch, dict) else False
-        detail_limits = engine.canarias_detail_restrictions(detail, record.get("source_details"), stale=detail_stale)
-        site_limits = engine.merge_site_restrictions([old, record, new, {"site_restrictions": detail_limits}])
+        site_inputs: list[dict] = [old, new]
+        for contribution in matched_contributions:
+            c_detail = contribution.get("raw", {}).get("detail")
+            c_fetch = contribution.get("raw", {}).get("detail_fetch") or {}
+            c_stale = bool((c_fetch.get("cache") or {}).get("stale")) if isinstance(c_fetch, dict) else False
+            c_limits = engine.canarias_detail_restrictions(c_detail, contribution.get("source_details"), stale=c_stale)
+            site_inputs.append(contribution)
+            if c_limits:
+                site_inputs.append({"site_restrictions": c_limits})
+        site_limits = engine.merge_site_restrictions(site_inputs)
         if site_limits:
             new["site_restrictions"] = site_limits
+            for candidate_claim in new.get("charge_price_claims") or []:
+                if isinstance(candidate_claim, dict) and isinstance(candidate_claim.get("resolved_tariff"), dict):
+                    candidate_claim["resolved_tariff"] = engine.apply_site_restrictions_to_tariff(
+                        candidate_claim["resolved_tariff"], site_limits,
+                    )
         else:
             new.pop("site_restrictions", None)
         if new.get("price_min") is None:
             new.pop("resolved_tariff", None)
-        elif new.get("resolved_tariff"):
+        elif "resolved_tariff" in new:
             rt = engine.resolved_tariff(new)
             if rt is not None:
                 new["resolved_tariff"] = rt
             else:
-                new.pop("resolved_tariff", None)
+                claim = new.get("charge_claim") or {}
+                src = claim.get("source") or new.get("source")
+                u = claim.get("url") or (new.get("source_url") if new.get("source") == src else None)
+                if src:
+                    new["resolved_tariff"] = engine.invalid_resolved_tariff(src, u, new["price_min"])
+                else:
+                    new.pop("resolved_tariff", None)
         candidate["records"][index] = new
         report["changed"] += 1
     candidate["generated_at"] = engine.now_iso()

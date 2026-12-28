@@ -4603,6 +4603,13 @@ def compact_station_for_ui(station: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(connector, dict)
         ]
 
+    if isinstance(row.get("charge_price_claims"), list):
+        row["charge_price_claims"] = [
+            {k: v for k, v in claim.items() if k != "resolved_tariff"}
+            if isinstance(claim, dict) else claim
+            for claim in row["charge_price_claims"]
+        ]
+
     time_bound_pricing = []
     for window in row.get("pricing") or []:
         if not isinstance(window, dict) or not any(window.get(k) for k in COMPACT_PRICING_FIELDS):

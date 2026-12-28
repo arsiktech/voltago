@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import gzip
+from importlib import import_module
 import io
 import json
 import sys
@@ -49,14 +50,30 @@ def osm(node_id=17, *, lat=39.47, lon=-0.37, **tags):
     return rows[0]
 
 
-def ocm(poi_id, cost, usage="Public", *, lat=39.47, lon=-0.37, name="Test"):
+def ocm(
+    poi_id,
+    cost,
+    usage="Public",
+    *,
+    lat=39.47,
+    lon=-0.37,
+    name="Test",
+    usage_extra=None,
+    status_type=None,
+    status_type_id=None,
+):
+    usage_obj = {"Title": usage, **(usage_extra or {})} if isinstance(usage, str) else usage
     poi = {
         "ID": poi_id,
         "UsageCost": cost,
-        "UsageType": {"Title": usage},
+        "UsageType": usage_obj,
         "AddressInfo": {"Title": name, "Latitude": lat, "Longitude": lon},
         "Connections": [{"ConnectionType": {"Title": "Type 2"}, "PowerKW": 22}],
     }
+    if status_type is not None:
+        poi["StatusType"] = status_type
+    if status_type_id is not None:
+        poi["StatusTypeID"] = status_type_id
     rows = []
     with tempfile.TemporaryDirectory() as cache, patch.object(ing, "CACHE", Path(cache)), \
             patch.object(ing, "cached_fetch", return_value=None):
@@ -370,6 +387,249 @@ class CrossSourceSiteAccessLayerTests(unittest.TestCase):
         real_ocm = copy.deepcopy(spoofed_ocm)
         real_ocm["sources"][0]["url"] = "https://map.openchargemap.io/?mode=details&id=1"
         self.assertEqual(site_restrictions(real_ocm), {"ocm_usage_type": "Privately Owned - Notice Required"})
+
+    def test_canarias_overlay_unions_restrictions_across_all_identity_matched_markers(self):
+        # P1 #1: two colocated Canarias markers (different record IDs & detail URLs)
+        # mapped to one €0.50 MapaREVE recipient; second marker's page says "Solo clientes".
+        public_marker = canarias_enriched("p61008", access_text="", description_text="")
+        public_marker["raw"]["source_record_id"] = "101"
+        public_marker["id"] = "canarias-marker-101"
+
+        restricted_marker = canarias_enriched("p61008", access_text="Solo clientes", description_text="")
+        restricted_marker["raw"]["source_record_id"] = "102"
+        restricted_marker["id"] = "canarias-marker-102"
+        restricted_marker["source_url"] = "https://canariasterecarga.com/es/p61009/"
+        restricted_marker["sources"][0]["url"] = "https://canariasterecarga.com/es/p61009/"
+        restricted_marker["raw"]["detail"]["source_url"] = "https://canariasterecarga.com/es/p61009/"
+        restricted_marker["raw"]["detail"]["canonical_url"] = "https://canariasterecarga.com/es/p61009/"
+
+        for order_name, pair in (
+            ("public_first", [public_marker, restricted_marker]),
+            ("restricted_first", [restricted_marker, public_marker]),
+        ):
+            with self.subTest(order=order_name):
+                primary = parse(reve(.5, lat=28.05, lon=-16.71, name=public_marker["name"]))
+                primary["address"] = public_marker["address"]
+                primary["merged_ids"] = [public_marker["id"], restricted_marker["id"]]
+                primary["sources"] = [
+                    *primary["sources"],
+                    copy.deepcopy(public_marker["sources"][0]),
+                    copy.deepcopy(restricted_marker["sources"][0]),
+                ]
+                with patch("scripts.canarias_details.page_identity_matches", return_value=(True, "same_site")):
+                    overlaid = enrichment.overlay_payload({"records": [primary]}, pair, ing)[0]["records"][0]
+                repeated = merge(json.loads(json.dumps(overlaid, allow_nan=False)))
+                for row in (overlaid, repeated):
+                    self.assertTrue(site_restrictions(row), order_name)
+                    self.assertEqual(reference_prices(row), [], order_name)
+                    self.assertEqual(eligibility_by_source([row])[REVE[0]]["eligible_stations"], 0, order_name)
+
+        # Unmatched wrong-site secondary marker must NOT contaminate a public primary marker.
+        wrong_site = copy.deepcopy(restricted_marker)
+        wrong_site["raw"]["detail"]["station_name"] = "Other Island Charger"
+        primary = parse(reve(.5, lat=28.05, lon=-16.71, name=public_marker["name"]))
+        primary["address"] = public_marker["address"]
+        primary["merged_ids"] = [public_marker["id"], wrong_site["id"]]
+        primary["sources"] = [*primary["sources"], copy.deepcopy(public_marker["sources"][0])]
+
+        def selective_identity(_old, detail):
+            return (detail.get("station_name") != "Other Island Charger", "same_site")
+
+        details_mod = import_module(enrichment.parse_canarias_detail.__module__)
+        with patch.object(details_mod, "page_identity_matches", side_effect=selective_identity):
+            clean = enrichment.overlay_payload({"records": [primary]}, [public_marker, wrong_site], ing)[0]["records"][0]
+        self.assertEqual(site_restrictions(clean), {})
+        self.assertEqual(reference_prices(clean), [.5])
+
+    def test_mapareve_evse_parking_restrictions_and_non_operational_statuses_block_rates(self):
+        # P1 #2: OCPI EVSE-level parking_restrictions and non-operational EVSE statuses.
+        for pr in (["CUSTOMERS"], ["DISABLED"], ["MOTORCYCLES"]):
+            with self.subTest(evse_parking=pr):
+                r = reve(.39)
+                r["evses"][0]["parking_restrictions"] = pr
+                station = merge(parse(r))
+                repeated = merge(json.loads(json.dumps(station, allow_nan=False)))
+                for row in (station, repeated):
+                    self.assertTrue(site_restrictions(row))
+                    self.assertEqual(reference_prices(row), [])
+                    self.assertEqual(eligibility_by_source([row])[REVE[0]]["eligible_stations"], 0)
+
+        for status in ("REMOVED", "INOPERATIVE", "OUTOFORDER"):
+            with self.subTest(evse_status=status):
+                r = reve(.39)
+                r["evses"][0]["status"] = status
+                station = merge(parse(r))
+                repeated = merge(json.loads(json.dumps(station, allow_nan=False)))
+                for row in (station, repeated):
+                    self.assertTrue(site_restrictions(row))
+                    self.assertEqual(reference_prices(row), [])
+                    self.assertEqual(eligibility_by_source([row])[REVE[0]]["eligible_stations"], 0)
+
+        # Multi-EVSE: all EVSEs non-operational blocks whole station; one broken/restricted EVSE
+        # beside one public operational EVSE excludes only the broken/restricted EVSE's rate.
+        both_broken = reve(.39)
+        second_evse = copy.deepcopy(both_broken["evses"][0])
+        second_evse["evse_id"] = "ES*REP*Ea*2"
+        both_broken["evses"][0]["status"] = "OUTOFORDER"
+        second_evse["status"] = "INOPERATIVE"
+        both_broken["evses"].append(second_evse)
+        self.assertEqual(reference_prices(merge(parse(both_broken))), [])
+
+        mixed_status = reve(.19)
+        public_evse = copy.deepcopy(reve(.45)["evses"][0])
+        public_evse["evse_id"] = "ES*REP*Ea*2"
+        mixed_status["evses"][0]["status"] = "OUTOFORDER"
+        mixed_status["evses"].append(public_evse)
+        self.assertEqual(reference_prices(merge(parse(mixed_status))), [.45])
+
+        mixed_pr = reve(.19)
+        mixed_pr["evses"][0]["parking_restrictions"] = ["CUSTOMERS"]
+        mixed_pr["evses"].append(copy.deepcopy(public_evse))
+        self.assertEqual(reference_prices(merge(parse(mixed_pr))), [.45])
+
+        # Control: EV_ONLY / PLUGGED stay eligible.
+        ev_only = reve(.39)
+        ev_only["evses"][0]["parking_restrictions"] = ["EV_ONLY", "PLUGGED"]
+        self.assertEqual(reference_prices(merge(parse(ev_only))), [.39])
+
+    def test_ocm_access_key_restricted_usage_and_non_operational_statuses_excluded_across_merges(self):
+        # P1 #3: structured OCM UsageType booleans/titles and StatusTypeID/IsOperational.
+        cases = [
+            ("access_key_required", {"usage": "Public", "usage_extra": {"IsAccessKeyRequired": True}}),
+            ("membership_required_bool", {"usage": "Public", "usage_extra": {"IsMembershipRequired": True}}),
+            ("usage_restricted", {"usage": "Restricted"}),
+            ("usage_permit_holders", {"usage": "Permit holders only"}),
+            ("status_is_operational_false", {"status_type": {"Title": "Temporarily Unavailable", "IsOperational": False}}),
+            ("status_id_30", {"status_type_id": 30}),
+            ("status_id_100", {"status_type_id": 100}),
+            ("status_id_150", {"status_type_id": 150}),
+            ("status_id_200", {"status_type_id": 200}),
+            ("status_id_210", {"status_type_id": 210}),
+        ]
+        for label, ocm_kwargs in cases:
+            for offset in (0.0, OFFSET_14M):
+                for reverse in (False, True):
+                    with self.subTest(case=label, offset=offset, reverse=reverse):
+                        ocm_row = ocm(
+                            301, "", lat=39.47, lon=-0.37, name="C.C. Mencey Bencomo", **ocm_kwargs,
+                        )
+                        reve_station = parse(reve(
+                            .39, lat=39.47 + offset, lon=-0.37,
+                            name="C.C. Mencey Bencomo", address="Calle Valois 1",
+                        ))
+                        pair = [reve_station, ocm_row] if reverse else [ocm_row, reve_station]
+                        station = merge(*pair)
+                        repeated = merge(json.loads(json.dumps(station, allow_nan=False)))
+                        for row in (station, repeated):
+                            self.assertTrue(site_restrictions(row))
+                            self.assertEqual(reference_prices(row), [])
+                            self.assertEqual(eligibility_by_source([row])[REVE[0]]["eligible_stations"], 0)
+
+        # Control: operational public OCM without access-key requirement stays eligible.
+        public_ocm = ocm(
+            302, "0.39 €/kWh", usage="Public", usage_extra={"IsAccessKeyRequired": False},
+            status_type={"Title": "Operational", "IsOperational": True}, status_type_id=50,
+            name="C.C. Mencey Bencomo",
+        )
+        merged_public = merge(public_ocm, parse(reve(.39, name="C.C. Mencey Bencomo")))
+        self.assertEqual(site_restrictions(merged_public), {})
+        self.assertEqual(reference_prices(merged_public), [.39])
+
+    def test_explicit_es_ca_en_physical_restrictions_and_tariff_alt_text_qualifiers(self):
+        # P1 #4a: ES/CA/EN physical site restrictions across note/note:es/note:ca/description.
+        for tag_key, text in (
+            ("note:es", "Solo con permiso"),
+            ("note:es", "Solo vehículos autorizados"),
+            ("note", "Permit holders only"),
+            ("note:ca", "Accés restringit"),
+            ("description", "Aparcament privat"),
+            ("note:ca", "Ús exclusiu per al personal autoritzat"),
+        ):
+            for offset in (0.0, OFFSET_14M):
+                for reverse in (False, True):
+                    with self.subTest(tag=tag_key, text=text, offset=offset, reverse=reverse):
+                        osm_row = osm(17, lat=39.47, lon=-0.37, **{tag_key: text})
+                        reve_station = parse(reve(.39, lat=39.47 + offset, lon=-0.37))
+                        pair = [reve_station, osm_row] if reverse else [osm_row, reve_station]
+                        station = merge(*pair)
+                        repeated = merge(json.loads(json.dumps(station, allow_nan=False)))
+                        for row in (station, repeated):
+                            self.assertTrue(site_restrictions(row))
+                            self.assertEqual(reference_prices(row), [])
+                            self.assertEqual(eligibility_by_source([row])[REVE[0]]["eligible_stations"], 0)
+
+        # P1 #4b: conditional/fee qualifiers in OCPI tariff_alt_text exclude €0.19 AC while keeping €0.46 DC.
+        for alt_text in (
+            "Válida los domingos",
+            "Tarifa de lunes a viernes",
+            "Weekends",
+            "0.19 €/kWh + 1 €/sesión",
+            "0.19 €/kWh + 1 €/h",
+        ):
+            with self.subTest(alt_text=alt_text):
+                row = reve(.19, .46)
+                row["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]["tariff_alt_text"] = [
+                    {"language": "es", "text": alt_text},
+                ]
+                station = merge(parse(row))
+                self.assertEqual(reference_prices(station), [.46])
+
+        # Control: plain public tariff_alt_text remains eligible.
+        clean = reve(.19, .46)
+        clean["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]["tariff_alt_text"] = [
+            {"language": "es", "text": "0,19 €/kWh IVA incluido. Soporte: info@operador.es"},
+        ]
+        self.assertEqual(reference_prices(merge(parse(clean))), [.19, .46])
+
+    def test_corrupt_or_missing_tariff_provenance_fails_closed_across_remerges_and_legacy_payloads(self):
+        # P1 #5a: corrupting resolved_tariff stays failed-closed across re-merges.
+        profile_fast = reve(.19)
+        profile_fast["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]["type"] = "PROFILE_FAST"
+        usd_row = reve(.19)
+        usd_row["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]["currency"] = "USD"
+        min_charge = reve(.19)
+        min_charge["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]["elements"].append(
+            {"price_components": [{"type": "MINIMUM", "price": 2.0}]}
+        )
+        for label, raw_row in (("profile_fast", profile_fast), ("usd", usd_row), ("minimum", min_charge)):
+            with self.subTest(corrupt=label):
+                station = parse(raw_row)
+                station["resolved_tariff"]["rates"] = None
+                self.assertEqual(reference_prices(station), [])
+                remerged = merge(station)
+                self.assertEqual(reference_prices(remerged), [])
+                self.assertEqual(eligibility_by_source([remerged]).get(REVE[0], {}).get("eligible_stations", 0), 0)
+                self.assertEqual(reference_prices(merge(remerged)), [])
+
+        # P1 #5b: legacy MapaREVE records from pre-PR build_payload() (without resolved_tariff)
+        # cannot prove OCPI Tariff.type/currency/fees/restrictions/parking/publish and must fail closed.
+        legacy_cases = [
+            ("profile_cheap", lambda r: r["evses"][0]["connectors"][0]["tariffs"][0]["tariff"].update(type="PROFILE_CHEAP")),
+            ("usd", lambda r: r["evses"][0]["connectors"][0]["tariffs"][0]["tariff"].update(currency="USD")),
+            ("flat_fee", lambda r: r["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]["elements"].append(
+                {"price_components": [{"type": "FLAT", "price": 1.0}]})),
+            ("time_limited", lambda r: r["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]["elements"][0].update(
+                restrictions={"start_time": "00:00", "end_time": "06:00"})),
+            ("customer_parking", lambda r: r["evses"][0].update(parking_restrictions=["CUSTOMERS"])),
+            ("unpublished", lambda r: r.update(publish=False)),
+        ]
+        for label, mutate in legacy_cases:
+            with self.subTest(legacy_mapareve=label):
+                r = reve(.19)
+                mutate(r)
+                legacy = parse(r)
+                # Strip new PR #93 provenance fields to reproduce a legacy base build_payload() row.
+                legacy.pop("resolved_tariff", None)
+                legacy.pop("site_restrictions", None)
+                legacy.get("raw", {}).pop("publish", None)
+                legacy.get("raw", {}).pop("parking_restrictions", None)
+                for c in legacy.get("charge_price_claims") or []:
+                    c.pop("resolved_tariff", None)
+                self.assertEqual(reference_prices(legacy), [])
+                self.assertEqual(eligibility_by_source([legacy]).get(REVE[0], {}).get("eligible_stations", 0), 0)
+                remerged = merge(legacy)
+                self.assertEqual(reference_prices(remerged), [])
+                self.assertEqual(eligibility_by_source([remerged]).get(REVE[0], {}).get("eligible_stations", 0), 0)
 
 
 class AdapterEvidenceTests(unittest.TestCase):
@@ -813,6 +1073,20 @@ class TariffTests(unittest.TestCase):
 class MainRankingAndServingParityTests(unittest.TestCase):
     """Adding site_restrictions and resolved_tariff preserves origin/main serving and ranking."""
 
+    def setUp(self):
+        self._clear_server_caches()
+
+    def tearDown(self):
+        self._clear_server_caches()
+
+    def _clear_server_caches(self):
+        server._INTEL_ENRICHED.update(key=None, intel=None, intel_coords=None, seeds=None, seeds_coords=None)
+        server._INTEL_SCOPED.clear()
+        server.CACHE.clear()
+        server.OVERVIEW_BYTES_CACHE.clear()
+        server.OVERVIEW_BBOX_BYTES_CACHE.clear()
+        agent_mcp._ID_INDEX.update(pool=None, index={})
+
     def _pair(self):
         a = merge(osm(17, lat=39.471, lon=-0.37, access="private"), parse(reve(.39, lat=39.471, lon=-0.37, name="Site A")))
         b = merge(osm(18, lat=39.475, lon=-0.37, access="yes"), parse(reve(.19, lat=39.475, lon=-0.37, name="Site B")))
@@ -826,18 +1100,57 @@ class MainRankingAndServingParityTests(unittest.TestCase):
                 claim.pop("resolved_tariff", None)
         return with_layers, baseline
 
+    def test_compact_ui_projection_never_exposes_eligible_claim_for_restricted_station(self):
+        # P1 #6: compact_station_for_ui & overview_response(compact=true) must not expose an
+        # eligible nested resolved_tariff or let a restricted merged charger become eligible.
+        restricted = merge(osm(17, lat=39.471, lon=-0.37, motor_vehicle="private"), parse(reve(.39, lat=39.471, lon=-0.37)))
+        self.assertEqual(reference_prices(restricted), [])
+        for claim in restricted.get("charge_price_claims") or []:
+            if "resolved_tariff" in claim:
+                self.assertTrue(all(r["eligibility"] != "eligible" for r in claim["resolved_tariff"]["rates"]))
+
+        compact = server.compact_station_for_ui(restricted)
+        self.assertNotIn("site_restrictions", compact)
+        self.assertNotIn("resolved_tariff", compact)
+        for claim in compact.get("charge_price_claims") or []:
+            self.assertNotIn("resolved_tariff", claim)
+        self.assertEqual(reference_prices(compact), [])
+        self.assertEqual(eligibility_by_source([compact]).get(REVE[0], {}).get("eligible_stations", 0), 0)
+
+        self._clear_server_caches()
+        meta = {"generated_at": "2026-12-28T00:00:00Z", "records": [copy.deepcopy(restricted)]}
+        with patch("server.load_intelligence_meta", return_value=meta):
+            _, payload = server.overview_response(
+                {"bbox": ["39.40,-0.45,39.55,-0.30"], "compact": ["true"]}, 5.0, False,
+            )
+        matching = [r for r in payload["leads"] if r["id"] == restricted["id"]]
+        self.assertEqual(len(matching), 1)
+        lead = matching[0]
+        for claim in lead.get("charge_price_claims") or []:
+            self.assertNotIn("resolved_tariff", claim)
+        self.assertEqual(reference_prices(lead), [])
+        self.assertEqual(eligibility_by_source([lead]).get(REVE[0], {}).get("eligible_stations", 0), 0)
+
+        # Also verify compact projection of a non-OCPI (Canarias) restricted station fails closed.
+        canarias_row = record(CANARIAS, .38)
+        restricted_canarias = merge(
+            osm(17, lat=canarias_row["lat"], lon=canarias_row["lon"], motor_vehicle="private"),
+            canarias_row,
+        )
+        compact_canarias = server.compact_station_for_ui(restricted_canarias)
+        self.assertEqual(reference_prices(compact_canarias), [])
+
     def test_nearby_overview_compact_summary_mcp_and_matrix_parity(self):
         with_layers, baseline = self._pair()
         empty_live = {"stations": [], "raw_count": 0, "cache": {}, "errors": []}
 
         # Compact & summary UI projections strip the new provenance layers identically.
         for rich, plain in zip(with_layers, baseline):
-            self.assertNotIn("site_restrictions", server.compact_station_for_ui(rich))
-            self.assertNotIn("resolved_tariff", server.compact_station_for_ui(rich))
-            self.assertEqual(
-                server.compact_station_for_ui(rich)["price_min"],
-                server.compact_station_for_ui(plain)["price_min"],
-            )
+            compact_rich = server.compact_station_for_ui(rich)
+            compact_plain = server.compact_station_for_ui(plain)
+            self.assertNotIn("site_restrictions", compact_rich)
+            self.assertNotIn("resolved_tariff", compact_rich)
+            self.assertEqual(compact_rich, compact_plain)
             self.assertEqual(
                 server.summary_station_for_ui(server._normalize_lead(copy.deepcopy(rich), "test"), "snap"),
                 server.summary_station_for_ui(server._normalize_lead(copy.deepcopy(plain), "test"), "snap"),
@@ -845,6 +1158,7 @@ class MainRankingAndServingParityTests(unittest.TestCase):
 
         # Nearby live_response ranking & decisions stay identical.
         def run_live(rows):
+            self._clear_server_caches()
             leads = [server._normalize_lead(copy.deepcopy(r), "free/cheap intelligence DB") for r in rows]
             with patch("server.fetch_mapareve", return_value=empty_live), \
                     patch("server.fetch_gaia_live", return_value=empty_live), \
@@ -863,12 +1177,16 @@ class MainRankingAndServingParityTests(unittest.TestCase):
             [(s["id"], s["decision"], s["price_min"], s.get("is_free")) for s in live_base["leads"]],
         )
 
-        # Overview (map-pin) ordering, candidate counts, and compact/summary payloads stay identical.
+        # Overview (map-pin) ordering, candidate counts, and compact/summary payloads stay identical
+        # with _INTEL_ENRICHED isolated between runs.
         def run_overview(rows, extra_params=None):
+            self._clear_server_caches()
             meta = {"generated_at": "2026-12-28T00:00:00Z", "records": copy.deepcopy(rows)}
             params = {"bbox": ["39.40,-0.45,39.55,-0.30"], **(extra_params or {})}
             with patch("server.load_intelligence_meta", return_value=meta), \
-                    patch("server.load_seed_leads", return_value=[]):
+                    patch("server._raw_seed_records", return_value=[]), \
+                    patch("server.load_seed_leads", return_value=[]), \
+                    patch("server.now_iso", return_value="2026-12-28T00:00:00Z"):
                 _, payload = server.overview_response(params, 5.0, False)
             return payload
 
@@ -883,8 +1201,10 @@ class MainRankingAndServingParityTests(unittest.TestCase):
         # Intelligence response keeps identical ids & prices.
         meta_rich = {"generated_at": "2026-12-28T00:00:00Z", "records": copy.deepcopy(with_layers)}
         meta_base = {"generated_at": "2026-12-28T00:00:00Z", "records": copy.deepcopy(baseline)}
+        self._clear_server_caches()
         with patch("server.load_intelligence_meta", return_value=meta_rich):
             intel_rich = server.intelligence_response({"limit": ["10"]})
+        self._clear_server_caches()
         with patch("server.load_intelligence_meta", return_value=meta_base):
             intel_base = server.intelligence_response({"limit": ["10"]})
         self.assertEqual([r["id"] for r in intel_rich["records"]], [r["id"] for r in intel_base["records"]])
@@ -898,6 +1218,7 @@ class MainRankingAndServingParityTests(unittest.TestCase):
 
         # MCP find_chargers & get_charger output stays identical.
         def run_mcp(rows):
+            self._clear_server_caches()
             leads = [server._normalize_lead(copy.deepcopy(r), "free/cheap intelligence DB") for r in rows]
             meta = {"generated_at": "2026-12-28T00:00:00Z", "records": copy.deepcopy(rows)}
             with patch("server.fetch_mapareve", return_value=empty_live), \

@@ -73,14 +73,25 @@ _OSM_ACCESS_KEYS = (
 _OSM_CONDITIONAL_ACCESS_KEYS = frozenset(f"{key}:conditional" for key in _OSM_ACCESS_KEYS)
 _AUTH_EXCLUSIVE_VALUES = frozenset({"only", "required", "mandatory"})
 _OCM_ACCESS_LIMIT_RE = re.compile(
-    r"private|staff|visitor|customer|notice|required|membership|members", re.I,
+    r"private|restricted|permit|staff|visitor|customer|notice|required|membership|members", re.I,
+)
+_OCM_NON_OPERATIONAL_STATUS_IDS = frozenset({30, 100, 150, 200, 210})
+_OCM_NON_OPERATIONAL_STATUS_RE = re.compile(
+    r"\b(?:not\s+operational|non[-_ ]?operational|temporarily\s+unavailable|unavailable|"
+    r"out\s+of\s+service|out\s+of\s+order|planned|removed|decommissioned)\b",
+    re.I,
 )
 _SITE_ACCESS_NOTE_RE = re.compile(
-    r"\b(?:private|privad[oa]s?|residents?|residentes?|staff|employees?|emplead[oa]s?|"
-    r"trabajador(?:as?|es)?|guests?|hu[eé]sped(?:es)?|customers?|clients?|clientes?|"
-    r"members?(?:ship)?|subscribers?|subscription|socios?|abonad[oa]s?|suscripci[oó]n|"
-    r"acceso\s+restringido|restricted\s+access|uso\s+restringido|uso\s+exclusivo|"
-    r"exclusiv[oa]\s+para|uso\s+interno|personal\s+autorizado|"
+    r"\b(?:private|privad[oa]s?|privat(?:s|da|des)?|residents?|residentes?|"
+    r"staff|employees?|emplead[oa]s?|empleat(?:s|des)?|"
+    r"trabajador(?:as?|es)?|treballador(?:s|es)?|"
+    r"guests?|hu[eé]sped(?:es)?|hostes?|customers?|clients?|clientes?|"
+    r"members?(?:ship)?|subscribers?|subscription|socios?|socis?|abonad[oa]s?|suscripci[oó]n|"
+    r"permit\s+holders?|con\s+permiso|amb\s+perm[ií]s|permiso\s+(?:previo|requerido)|"
+    r"acceso\s+restringido|acc[eéè]s\s+restringit|restricted\s+access|"
+    r"uso\s+restringido|[uú]s\s+restringit|uso\s+exclusivo|[uú]s\s+exclusiu|"
+    r"exclusiv[oa]\s+para|exclusiu\s+per\s+a|uso\s+interno|[uú]s\s+intern|"
+    r"(?:personal|veh[ií]culos?)\s+autorizad[oa]s?|(?:personal|vehicles?)\s+autoritzat(?:s|des)?|"
     r"authorized\s+(?:only|personnel|vehicles?))\b",
     re.I,
 )
@@ -95,8 +106,8 @@ _MUNICIPAL_SITE_LIMIT_RE = re.compile(
 )
 _OPERATIONAL_MUNICIPAL_STATUSES = frozenset({"OPEN", "AVAILABLE", "OPERATIONAL"})
 _NON_OPERATIONAL_STATUSES = frozenset({
-    "NON_OPERATIONAL", "OUT_OF_SERVICE", "OUTOFSERVICE", "INOPERATIVE",
-    "REMOVED", "CLOSED", "DECOMMISSIONED",
+    "NON_OPERATIONAL", "OUT_OF_SERVICE", "OUTOFSERVICE", "OUT_OF_ORDER", "OUTOFORDER",
+    "INOPERATIVE", "REMOVED", "PLANNED", "CLOSED", "DECOMMISSIONED",
 })
 _RESTRICTED_OCPI_PARKING = frozenset({"CUSTOMERS", "DISABLED", "MOTORCYCLES"})
 
@@ -126,14 +137,23 @@ _OSM_EVIDENCE_CHARGE_RE = re.compile(
 _TARIFF_CONDITION_RE = re.compile(
     r"(?<!\w)@|@(?!\w[a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+)+)|"
     r"\d{1,2}:\d{2}|"
+    r"\+\s*[0-9]+(?:[.,][0-9]+)?\s*(?:€|EUR)\b|"
     r"\b(?:members?(?:ship)?|subscribers?|subscription|customers?|clients?|guests?|"
-    r"private|conditional|night|off[- ]peak|only|socios?|clientes?|abonad[oa]s?|"
+    r"private|conditional|night|off[- ]peak|only|socios?|socis?|clientes?|abonad[oa]s?|"
     r"suscripci[oó]n|nocturn[ao]s?|overnight|s[oó]lo|m[ií]nim[oa]|hasta|desde|"
-    r"privad[oa]s?|residentes?|residents?|staff|emplead[oa]s?|trabajador(?:as?|es)?|"
-    r"employees?|hu[eé]sped(?:es)?|acceso\s+restringido|uso\s+exclusivo|"
+    r"privad[oa]s?|privat(?:s|da|des)?|residentes?|residents?|staff|"
+    r"emplead[oa]s?|empleat(?:s|des)?|trabajador(?:as?|es)?|treballador(?:s|es)?|"
+    r"employees?|hu[eé]sped(?:es)?|hostes?|permit\s+holders?|con\s+permiso|amb\s+perm[ií]s|"
+    r"acceso\s+restringido|acc[eéè]s\s+restringit|uso\s+exclusivo|[uú]s\s+exclusiu|"
+    r"(?:personal|veh[ií]culos?)\s+autorizad[oa]s?|(?:personal|vehicles?)\s+autoritzat(?:s|des)?|"
+    r"lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bados?|domingos?|"
+    r"fin(?:es)?\s+de\s+semana|festivos?|laborables?|"
+    r"dilluns|dimarts|dimecres|dijous|divendres|dissabtes?|diumenges?|caps?\s+de\s+setmana|festius?|"
+    r"mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|"
+    r"weekends?|weekdays?|holidays?|"
     r"tarifa\s+valle|inicio\s+de\s+sesi[oó]n|start[- ]fee|"
-    r"(?:per|por)[ -]+min(?:ut[eo])?s?)\b|"
-    r"/\s*min(?:ut[eo])?s?\b",
+    r"(?:per|por)[ -]+(?:min(?:ut[eo])?s?|h(?:ora|our)?s?|sesi[oó]n|session|charge|connection))\b|"
+    r"/\s*(?:min(?:ut[eo])?s?|h(?:ora|our)?s?|hr|sesi[oó]n|session|sess[ií][oó]|carga|charge|conexi[oó]n|connection)\b",
     re.I,
 )
 _NON_ENERGY_UNIT_RE = re.compile(r"/\s*(?!kW\s*h\b)(?:[kMG]?W[ph]?|[kMG]?VA)\b", re.I)
@@ -417,10 +437,35 @@ def extract_site_restrictions(row: dict[str, Any]) -> dict[str, Any]:
             if any(tok in _AUTH_EXCLUSIVE_VALUES for tok in _split_semicolon_tokens(val)):
                 terms = _merge_dicts(terms, {key: val})
 
-    # 3. OpenChargeMap UsageType (raw and ALL contributing sources, including legacy merges).
-    ocm_usage = str(raw.get("UsageType") or "").strip()
+    # 3. OpenChargeMap UsageType, access-key booleans, and non-operational status (raw + ALL sources).
+    raw_usage_type = raw.get("UsageType")
+    if isinstance(raw_usage_type, dict):
+        ocm_usage = str(raw_usage_type.get("Title") or "").strip()
+        if raw_usage_type.get("IsAccessKeyRequired") is True:
+            terms = _merge_dicts(terms, {"ocm_access_key_required": True})
+        if raw_usage_type.get("IsMembershipRequired") is True:
+            terms = _merge_dicts(terms, {"ocm_membership_required": True})
+    else:
+        ocm_usage = str(raw_usage_type or "").strip()
     if ocm_usage and _OCM_ACCESS_LIMIT_RE.search(ocm_usage):
         terms = _merge_dicts(terms, {"ocm_usage_type": ocm_usage})
+    if raw.get("UsageTypeIsAccessKeyRequired") is True:
+        terms = _merge_dicts(terms, {"ocm_access_key_required": True})
+    if raw.get("UsageTypeIsMembershipRequired") is True:
+        terms = _merge_dicts(terms, {"ocm_membership_required": True})
+    raw_status_type = raw.get("StatusType")
+    if raw.get("StatusTypeIsOperational") is False or (
+        isinstance(raw_status_type, dict) and raw_status_type.get("IsOperational") is False
+    ):
+        terms = _merge_dicts(terms, {"ocm_non_operational": True})
+    raw_status_id = raw.get("StatusTypeID")
+    if isinstance(raw_status_id, int) and not isinstance(raw_status_id, bool) and raw_status_id in _OCM_NON_OPERATIONAL_STATUS_IDS:
+        terms = _merge_dicts(terms, {"ocm_status_id": raw_status_id})
+    raw_status_title = str(raw.get("StatusTypeTitle") or (
+        raw_status_type.get("Title") if isinstance(raw_status_type, dict) else ""
+    ) or "").strip()
+    if raw_status_title and _OCM_NON_OPERATIONAL_STATUS_RE.search(raw_status_title):
+        terms = _merge_dicts(terms, {"ocm_status": raw_status_title})
     for src in sources:
         ev = str(src.get("evidence") or "")
         if not ev or not _is_ocm_name_or_url(src.get("name"), src.get("url"), ev):
@@ -432,6 +477,11 @@ def extract_site_restrictions(row: dict[str, Any]) -> dict[str, Any]:
                 terms = _merge_dicts(terms, {"ocm_usage_type": usage_val})
         elif _OCM_ACCESS_LIMIT_RE.search(ev):
             terms = _merge_dicts(terms, {"ocm_usage_type": ev[:120]})
+        status_match = re.search(r"\bStatus:\s*([^;]+)", ev, re.I)
+        if status_match:
+            status_val = status_match.group(1).strip()
+            if _OCM_NON_OPERATIONAL_STATUS_RE.search(status_val):
+                terms = _merge_dicts(terms, {"ocm_status": status_val})
 
     # 4. València OpenData municipal operational / solar / overnight / resident restrictions.
     has_valencia = _is_valencia_source(row_source) or any(
@@ -474,12 +524,21 @@ def extract_site_restrictions(row: dict[str, Any]) -> dict[str, Any]:
     if not detail_stale and isinstance(sde.get("tariff_restrictions"), dict) and sde["tariff_restrictions"]:
         terms = _merge_dicts(terms, {"station_conditions": sde["tariff_restrictions"]})
 
-    # 6. MapaREVE / OCPI location-level publish & parking_restrictions.
+    # 6. MapaREVE / OCPI location-level & EVSE-level publish, status, and parking_restrictions.
     if raw.get("publish") is False:
         terms = _merge_dicts(terms, {"ocpi_publish": False})
     loc_status = str(raw.get("location_status") or "").strip().upper()
     if loc_status in _NON_OPERATIONAL_STATUSES:
         terms = _merge_dicts(terms, {"status": raw.get("location_status")})
+    evse_status_counts = raw.get("evse_status_counts")
+    if isinstance(evse_status_counts, dict) and evse_status_counts:
+        active_statuses = [
+            str(st).strip().upper()
+            for st, cnt in evse_status_counts.items()
+            if isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and cnt > 0
+        ]
+        if active_statuses and all(st in _NON_OPERATIONAL_STATUSES for st in active_statuses):
+            terms = _merge_dicts(terms, {"evse_status": sorted(set(active_statuses))})
     parking_restrictions = raw.get("parking_restrictions")
     if isinstance(parking_restrictions, list):
         blocked = sorted({
@@ -540,15 +599,31 @@ def ocpi_energy_components(
     connector: Any,
     label: Any,
     evse_id: Any,
+    *,
+    evse_status: Any = None,
+    evse_parking_restrictions: Any = None,
 ) -> Iterator[tuple[float, EnergyRate]]:
     """Pair each OCPI 2.2.1 ENERGY discovery amount with its own tariff terms.
 
     A FLAT/TIME/PARKING_TIME/MINIMUM/FREE_PERIOD component may occupy another
     element of the same tariff; element-level TariffRestrictions apply only to
-    their own element.
+    their own element. EVSE-level operational status and parking restrictions
+    apply to every connector on that EVSE.
     """
     if not isinstance(connector, dict):
         return
+    evse_common: dict[str, Any] = {}
+    evse_status_up = str(evse_status or "").strip().upper()
+    if evse_status_up in _NON_OPERATIONAL_STATUSES:
+        evse_common["evse_status"] = evse_status_up
+    if isinstance(evse_parking_restrictions, list):
+        blocked_pr = sorted({
+            str(tok).strip().upper()
+            for tok in evse_parking_restrictions
+            if str(tok).strip().upper() in _RESTRICTED_OCPI_PARKING
+        })
+        if blocked_pr:
+            evse_common["parking_restrictions"] = blocked_pr
     power_type = str(connector.get("power_type") or "").upper().split("_")[0]
     current: Literal["ac", "dc"] | None = (
         power_type.lower() if power_type in {"AC", "DC"} else _current(label)  # type: ignore[assignment]
@@ -565,7 +640,7 @@ def ocpi_energy_components(
             for element in elements if isinstance(element, dict)
             for pc in element.get("price_components") or [] if isinstance(pc, dict)
         ]
-        common = {**_restrictions(connector), **_restrictions(wrapper), **_restrictions(tariff)}
+        common = {**evse_common, **_restrictions(connector), **_restrictions(wrapper), **_restrictions(tariff)}
         raw_type = tariff.get("type")
         norm_type = "" if raw_type is None else str(raw_type).strip().upper()
         if norm_type not in _PUBLIC_OCPI_TARIFF_TYPES:
@@ -697,7 +772,17 @@ def _scalar_rate(
     if source == row.get("source") and _norm_url(url) == _norm_url(row.get("source_url")):
         raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
     valid = valid and _eur_energy(raw)
-    if _is_osm_name_or_url(source) or _is_ocm_name_or_url(source):
+    if "mapareve" in source.casefold():
+        # OCPI feeds require parsed ocpi_energy_components provenance; a flattened
+        # legacy scalar cannot prove Tariff.type, currency, fees, restrictions, or publish.
+        valid = False
+        terms["missing_ocpi_provenance"] = True
+    elif "raw" not in row and "access_claim" not in row:
+        # Stripped UI projections (compact/summary) drop site_restrictions and raw
+        # provenance and must fail closed instead of promoting price_min.
+        valid = False
+        terms["missing_provenance"] = True
+    elif _is_osm_name_or_url(source) or _is_ocm_name_or_url(source):
         quoted, conditions = _text_terms(raw, source, value, evidence)
         valid = valid and quoted
         terms.update(conditions)
@@ -761,6 +846,51 @@ def _identity_matches(stored: Any, source: str, url: str | None, value: float) -
         and _norm_url(stored.get("source_url")) == _norm_url(url)
         and _number(stored.get("price_min")) == value
     )
+
+
+def invalid_resolved_tariff(
+    source: str,
+    url: str | None,
+    price_min: float,
+    *,
+    fetched_at: str | None = None,
+    reason: str = "invalid_provenance",
+) -> ResolvedTariff:
+    """Explicit fail-closed provenance tombstone when a stored tariff is corrupt or rejected."""
+    return {
+        "source": source,
+        "source_url": url,
+        "fetched_at": fetched_at,
+        "price_min": price_min,
+        "rates": [{
+            "eur_per_kwh": None,
+            "current": None,
+            "eligibility": "invalid",
+            "restrictions": {reason: True},
+        }],
+    }
+
+
+def apply_site_restrictions_to_tariff(
+    tariff: dict[str, Any] | None,
+    site: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Overlay station-level physical restrictions onto a resolved_tariff dict."""
+    if not isinstance(tariff, dict) or not site:
+        return tariff
+    rates = tariff.get("rates")
+    if not isinstance(rates, list):
+        return tariff
+    updated_rates = [
+        {
+            **rate,
+            "eligibility": "conditional" if rate.get("eligibility") == "eligible" else rate.get("eligibility"),
+            "restrictions": _merge_dicts(rate.get("restrictions") or {}, site),
+        }
+        if isinstance(rate, dict) else rate
+        for rate in rates
+    ]
+    return {**tariff, "rates": updated_rates}
 
 
 def resolved_tariff(row: dict[str, Any], *, rates: list[EnergyRate] | None = None) -> ResolvedTariff | None:

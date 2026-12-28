@@ -42,8 +42,10 @@ try:
     from .price_evidence import enrich_price_evidence, price_evidence_counts
     from .source_attribution import stamp_row
     from .tariff_eligibility import (
+        apply_site_restrictions_to_tariff,
         canarias_detail_restrictions,
         extract_site_restrictions,
+        invalid_resolved_tariff,
         merge_site_restrictions,
         ocpi_energy_components,
         resolved_tariff,
@@ -61,8 +63,10 @@ except ImportError:  # Direct `python3 scripts/ingest_sources.py` execution.
     from price_evidence import enrich_price_evidence, price_evidence_counts
     from source_attribution import stamp_row
     from tariff_eligibility import (
+        apply_site_restrictions_to_tariff,
         canarias_detail_restrictions,
         extract_site_restrictions,
+        invalid_resolved_tariff,
         merge_site_restrictions,
         ocpi_energy_components,
         resolved_tariff,
@@ -2338,8 +2342,11 @@ def source_openchargemap(records: List[Dict[str, Any]]) -> None:
                     "license": "OpenChargeMap user-submitted media",
                 })
             parking_note = parking_context_note or "Community directory cost evidence; verify in the operator app/onsite because OCM can be stale."
+            usage_type_obj = poi.get("UsageType") if isinstance(poi.get("UsageType"), dict) else {}
+            status_type_obj = poi.get("StatusType") if isinstance(poi.get("StatusType"), dict) else {}
+            status_type_id = poi.get("StatusTypeID") if poi.get("StatusTypeID") is not None else status_type_obj.get("ID")
             before = len(records)
-            add_record(records, source="OpenChargeMap public snapshot", source_url=source_page, name=name, address=addr.get("AddressLine1") or "", city=addr.get("Town") or "", lat=lat, lon=lon, price_min=price, free_condition=openchargemap_price_condition(price), connector_labels=labels, max_power_kw=max_kw, status=status, reliability=reliability, evidence=evidence, parking_kind=parking_kind, parking_note=parking_note, raw={"UUID": poi.get("UUID"), "ID": poi_id, "LastVerified": poi.get("DateLastVerified"), "DateLastStatusUpdate": poi.get("DateLastStatusUpdate"), "DateLastConfirmed": poi.get("DateLastConfirmed"), "SubmissionStatus": (poi.get("SubmissionStatus") or {}).get("Title"), "addr:postcode": addr.get("Postcode"), "UsageCost": usage_cost, "UsageType": usage, "NumberOfPoints": poi.get("NumberOfPoints"), "StatusTypeID": poi.get("StatusTypeID"), "StatusTypeTitle": (poi.get("StatusType") or {}).get("Title"), "connector_status_fields": bool(conns)}, connectors=connector_rows, photos=photos, port_count=count_int(poi.get("NumberOfPoints"), default=0), source_artifact=source_artifact)
+            add_record(records, source="OpenChargeMap public snapshot", source_url=source_page, name=name, address=addr.get("AddressLine1") or "", city=addr.get("Town") or "", lat=lat, lon=lon, price_min=price, free_condition=openchargemap_price_condition(price), connector_labels=labels, max_power_kw=max_kw, status=status, reliability=reliability, evidence=evidence, parking_kind=parking_kind, parking_note=parking_note, raw={"UUID": poi.get("UUID"), "ID": poi_id, "LastVerified": poi.get("DateLastVerified"), "DateLastStatusUpdate": poi.get("DateLastStatusUpdate"), "DateLastConfirmed": poi.get("DateLastConfirmed"), "SubmissionStatus": (poi.get("SubmissionStatus") or {}).get("Title"), "addr:postcode": addr.get("Postcode"), "UsageCost": usage_cost, "UsageType": usage, "UsageTypeIsAccessKeyRequired": usage_type_obj.get("IsAccessKeyRequired"), "UsageTypeIsMembershipRequired": usage_type_obj.get("IsMembershipRequired"), "NumberOfPoints": poi.get("NumberOfPoints"), "StatusTypeID": status_type_id, "StatusTypeTitle": status_type_obj.get("Title"), "StatusTypeIsOperational": status_type_obj.get("IsOperational"), "connector_status_fields": bool(conns)}, connectors=connector_rows, photos=photos, port_count=count_int(poi.get("NumberOfPoints"), default=0), source_artifact=source_artifact)
             if len(records) == before:
                 continue
             source_last_updated = raw_last_seen(records[-1].get("raw") or {})
@@ -4000,16 +4007,27 @@ def dedupe(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         site_limits = merge_site_restrictions([*items, base])
         if site_limits:
             base["site_restrictions"] = site_limits
+            for candidate in base.get("charge_price_claims") or []:
+                if isinstance(candidate, dict) and isinstance(candidate.get("resolved_tariff"), dict):
+                    candidate["resolved_tariff"] = apply_site_restrictions_to_tariff(
+                        candidate["resolved_tariff"], site_limits,
+                    )
         else:
             base.pop("site_restrictions", None)
         if base.get("price_min") is None:
             base.pop("resolved_tariff", None)
-        elif base.get("resolved_tariff"):
+        elif "resolved_tariff" in base:
             rt = resolved_tariff(base)
             if rt is not None:
                 base["resolved_tariff"] = rt
             else:
-                base.pop("resolved_tariff", None)
+                claim = base.get("charge_claim") or {}
+                src = claim.get("source") or base.get("source")
+                u = claim.get("url") or (base.get("source_url") if base.get("source") == src else None)
+                if src:
+                    base["resolved_tariff"] = invalid_resolved_tariff(src, u, base["price_min"])
+                else:
+                    base.pop("resolved_tariff", None)
         base["confidence"] = min(99, rank.get(base.get("reliability"), 50) + min(15, len(sources) * 3) - (15 if has_restricted_free else 0))
         merged_fetched_at = oldest_contributing_source_timestamp(items)
         if merged_fetched_at is not None:
@@ -4261,6 +4279,8 @@ def charge_price_candidates(items: Iterable[Dict[str, Any]]) -> List[Dict[str, A
             rt = resolved_tariff(owner)
             if rt is not None:
                 tariff["resolved_tariff"] = rt
+            elif source:
+                tariff["resolved_tariff"] = invalid_resolved_tariff(source, url or None, price)
             if candidate.get("pricing"):
                 tariff["pricing"] = list(candidate["pricing"])
             if candidate.get("tariff_details"):
@@ -4556,16 +4576,27 @@ def merge_cross_source_duplicates(records: List[Dict[str, Any]], *, radius_km: f
         site_limits = merge_site_restrictions([*items, base])
         if site_limits:
             base["site_restrictions"] = site_limits
+            for candidate in base.get("charge_price_claims") or []:
+                if isinstance(candidate, dict) and isinstance(candidate.get("resolved_tariff"), dict):
+                    candidate["resolved_tariff"] = apply_site_restrictions_to_tariff(
+                        candidate["resolved_tariff"], site_limits,
+                    )
         else:
             base.pop("site_restrictions", None)
         if base.get("price_min") is None:
             base.pop("resolved_tariff", None)
-        elif base.get("resolved_tariff"):
+        elif "resolved_tariff" in base:
             rt = resolved_tariff(base)
             if rt is not None:
                 base["resolved_tariff"] = rt
             else:
-                base.pop("resolved_tariff", None)
+                claim = base.get("charge_claim") or {}
+                src = claim.get("source") or base.get("source")
+                u = claim.get("url") or (base.get("source_url") if base.get("source") == src else None)
+                if src:
+                    base["resolved_tariff"] = invalid_resolved_tariff(src, u, base["price_min"])
+                else:
+                    base.pop("resolved_tariff", None)
         base["confidence"] = min(99, RELIABILITY_RANK.get(base.get("reliability"), 50) + min(15, len(srcs) * 3))
         merged_fetched_at = oldest_contributing_source_timestamp(items)
         if merged_fetched_at is not None:
@@ -5750,18 +5781,37 @@ def parse_mapareve_public_pages(
         power_values: List[float] = []
         status_counts: Dict[str, int] = defaultdict(int)
         timestamps: List[str] = []
+        restricted_ocpi_parking = {"CUSTOMERS", "DISABLED", "MOTORCYCLES"}
+        non_operational_evse_statuses = {
+            "NON_OPERATIONAL", "OUT_OF_SERVICE", "OUTOFSERVICE", "OUT_OF_ORDER", "OUTOFORDER",
+            "INOPERATIVE", "REMOVED", "PLANNED", "CLOSED", "DECOMMISSIONED",
+        }
+        operational_evse_pr: List[List[str]] = []
         for evse in evses:
             status = str(evse.get("status") or "UNKNOWN").upper()
             status_counts[status] += 1
             if evse.get("status_updated_at"):
                 timestamps.append(str(evse["status_updated_at"]))
+            evse_pr = [
+                str(tok).strip().upper()
+                for tok in (evse.get("parking_restrictions") or [])
+                if str(tok).strip().upper() in restricted_ocpi_parking
+            ] if isinstance(evse.get("parking_restrictions"), list) else []
+            if status not in non_operational_evse_statuses:
+                operational_evse_pr.append(evse_pr)
             for connector in evse.get("connectors") or []:
                 if not isinstance(connector, dict):
                     continue
                 standard = str(connector.get("standard") or "").strip()
                 label = connector_label_from_token(standard) or standard or "Unknown connector"
                 energy_prices = []
-                for value, rate in ocpi_energy_components(connector, label, evse.get("evse_id")):
+                for value, rate in ocpi_energy_components(
+                    connector,
+                    label,
+                    evse.get("evse_id"),
+                    evse_status=status,
+                    evse_parking_restrictions=evse.get("parking_restrictions"),
+                ):
                     energy_prices.append(value)  # Keep the existing discovery projection.
                     rates.append(rate)
                 prices.extend(energy_prices)
@@ -5796,6 +5846,12 @@ def parse_mapareve_public_pages(
             + (f"cheapest published ENERGY component {price_min} €/kWh. " if price_min is not None else "no ENERGY price component published. ")
             + "This row is a cached intelligence snapshot; live status and prices always come from the live MapaREVE fetch."
         )
+        station_parking_restrictions = list(row["parking_restrictions"]) if isinstance(row.get("parking_restrictions"), list) else []
+        if operational_evse_pr and all(operational_evse_pr):
+            for pr_list in operational_evse_pr:
+                for tok in pr_list:
+                    if tok not in station_parking_restrictions:
+                        station_parking_restrictions.append(tok)
         before_add = len(parsed)
         add_record(
             parsed,
@@ -5837,7 +5893,7 @@ def parse_mapareve_public_pages(
                 "source": "mapareve-public-web-api",
                 "updated_at": last_updated or None,
                 **({"publish": row["publish"]} if "publish" in row else {}),
-                **({"parking_restrictions": list(row["parking_restrictions"])} if isinstance(row.get("parking_restrictions"), list) and row.get("parking_restrictions") else {}),
+                **({"parking_restrictions": station_parking_restrictions} if station_parking_restrictions else {}),
             },
             connectors=connectors,
             port_count=len(connectors) or None,
