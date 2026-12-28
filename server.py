@@ -1254,6 +1254,23 @@ def recommendation_score(item: Dict[str, Any]) -> float:
     return round(score, 2)
 
 
+def finder_price(item: Dict[str, Any]) -> Optional[float]:
+    """Compare reported energy prices without promoting them to verified tariffs."""
+    status = item.get("price_window_status") or {}
+    if any(w.get("valid_from") or w.get("valid_until") or w.get("days") or w.get("hours_unpublished")
+           for w in item.get("pricing") or [] if isinstance(w, dict)):
+        if item.get("cache_stale"):
+            return None
+        if "current_price_min" in item or "current_price_min" in status:
+            current = safe_float(item.get("current_price_min", status.get("current_price_min")))
+            return current if current == 0 or station_currency(item) == "EUR" else None
+        if status.get("is_currently_within_standard") is False:
+            return None
+    if item.get("price_min") is None and item.get("is_free") is True:
+        return 0.0
+    return euro_price(item)
+
+
 def nearby_sort_key(item: Dict[str, Any]) -> Tuple[int, int, float, float, str]:
     """Order located results by honesty first, then proximity inside that tier.
 
@@ -4309,8 +4326,8 @@ def apply_free_only_filter(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Post-filter an /api/chargers payload to genuinely-free rows (both tiers)."""
     stations = payload.get("stations") or []
     leads = payload.get("leads") or []
-    kept_stations = [row for row in stations if free_row(row)]
-    kept_leads = [row for row in leads if free_row(row)]
+    kept_stations = [row for row in stations if finder_price(row) == 0]
+    kept_leads = [row for row in leads if finder_price(row) == 0]
     payload["stations"] = kept_stations
     payload["leads"] = kept_leads
     meta = payload.setdefault("meta", {})
@@ -4792,9 +4809,7 @@ def overview_response(params: Dict[str, List[str]], max_price: float, fast_only:
     origin = (user_lat, user_lon) if user_lat is not None and user_lon is not None and -90 <= user_lat <= 90 and -180 <= user_lon <= 180 else None
     candidates, candidate_count = overview_candidates(bbox, price_cap, fast_only, origin)
     for lead in candidates:
-        price = euro_price(lead)
-        if price is None and lead.get("is_free") is True:
-            price = 0.0
+        price = finder_price(lead)
         # 5.0 is the clients' broad-discovery sentinel. Explicit price limits
         # exclude unknown tariffs before ranking and the response-size cutoff.
         if price is None:

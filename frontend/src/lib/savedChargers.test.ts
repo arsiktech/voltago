@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { readSaved, readSignedIn, savedAbsenceText, toggleSaved, writeSaved, writeSignedIn, type SavedCharger } from './savedChargers'
+import { changeSaved, readSaved, readSignedIn, savedAbsenceText, toggleSaved, writeSaved, writeSignedIn, type SavedCharger } from './savedChargers'
 
 function memory(): Storage {
   const data = new Map<string, string>()
@@ -42,6 +42,22 @@ describe('saved chargers', () => {
     const storage = memory()
     storage.setItem('volta.savedChargers', '{')
     expect(readSaved(storage)).toEqual([])
+  })
+
+  it('applies repeated save or remove requests without undoing a concurrent addition', () => {
+    const storage = memory()
+    writeSaved(storage, [charger('b')])
+    for (const save of [true, true, false, false]) {
+      const next = changeSaved(readSaved(storage), charger('a'), save)
+      expect(writeSaved(storage, next)).toBe(true)
+      expect(readSaved(storage)).toEqual(save ? [charger('a'), charger('b')] : [charger('b')])
+    }
+  })
+
+  it('reports a failed write so the next change can use the in-memory list', () => {
+    const storage = memory()
+    storage.setItem = () => { throw new Error('Quota exceeded') }
+    expect(writeSaved(storage, [charger('a')])).toBe(false)
   })
 
   it('keeps the newest 200 chargers', () => {

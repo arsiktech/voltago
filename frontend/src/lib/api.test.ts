@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
-import { DEFAULT_FILTERS } from './format'
+import { chooseChargersData, DEFAULT_FILTERS } from './format'
 import {
   chargersQueryKey,
   chargersQueryOptions,
@@ -386,6 +386,45 @@ describe('query observer cancellation', () => {
       data: { stations: [{ id: 'qa:neighbor' }] },
     })
     expect(client.getQueryState(oldOptions.queryKey)?.fetchStatus).toBe('idle')
+    client.clear()
+  })
+})
+
+describe('finder payload safety', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('offers retry on a live failure delivered as HTTP 200 without promoting retained rows', async () => {
+    const station = { id: 'old', verification: { live_verified: true } }
+    const payload = { stations: [station], leads: [], cache: { live_failed: true } }
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => payload })))
+    const client = new QueryClient()
+    const live = await client.fetchQuery(chargersQueryOptions({ filters: DEFAULT_FILTERS }))
+    const choice = chooseChargersData({ live, overview: false, isFetching: false, isPlaceholder: false, viewportBbox: null })
+    expect(choice.liveFailed).toBe(true)
+    expect(choice.data?.stations[0]).toMatchObject({ id: 'old', cache_stale: true })
+    client.clear()
+  })
+
+  it('marks cached rows stale and keeps leads out of live status even if flags are missing', async () => {
+    const row = { id: 'bay', verification: { live_verified: true } }
+    const payload = { stations: [row], leads: [{ ...row, id: 'lead' }], cache: { offline: true } }
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => payload })))
+    const client = new QueryClient()
+    const result = await client.fetchQuery(chargersQueryOptions({ filters: DEFAULT_FILTERS }))
+    expect(result.stations[0]).toMatchObject({ cache_stale: true })
+    expect(result.leads[0]).toMatchObject({ lead: true, cache_stale: true })
+    expect(row).not.toHaveProperty('cache_stale')
+    client.clear()
+  })
+
+  it('preserves independent fresh rows when a different source fails', async () => {
+    const current = { id: 'current', verification: { live_verified: true } }
+    const payload = { stations: [current, { id: 'old', cache_stale: true }], leads: [],
+      cache: { stale: true, fresh_live_authority: true, mixed_live: true } }
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => payload })))
+    const client = new QueryClient()
+    const result = await client.fetchQuery(chargersQueryOptions({ filters: DEFAULT_FILTERS }))
+    expect(result.stations).toEqual(payload.stations)
     client.clear()
   })
 })

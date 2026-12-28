@@ -502,15 +502,6 @@
 .maplibregl-ctrl-bottom-right {
   opacity: 0.7;
 }
-/* Mobile: the map canvas is the strip above the bottom sheet, so a station popup may
-   legitimately extend past the canvas; clip it at the sheet edge and the driver loses
-   the card. The popup layer already sits above the panel (z-index 40 > 20). */
-@media (max-width: 767px) {
-  /* Outrank MapLibre's lazily loaded .maplibregl-map overflow rule. */
-  .discovery-map .maplibregl-map {
-    overflow: visible;
-  }
-}
 .volta-popup .maplibregl-popup-content,
 .maplibregl-popup-content {
   background: var(--surface);
@@ -523,16 +514,24 @@
 .volta-popup {
   z-index: 40;
 }
-/* A popup must fit on either side of its pin, including the extra place action.
-   Keep long source details scrollable on shorter desktop maps. Mobile popups
-   intentionally extend beyond the map strip above the sheet. */
-@media (min-width: 768px) {
-  .volta-popup .maplibregl-popup-content {
-    max-height: calc((100dvh - var(--header-height) - var(--page-gutter)) / 2 - 74px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
+/* Keep the price, parking and actions within reach. Longer facts can scroll. */
+.volta-popup .volta-pin-card {
+  display: flex; flex-direction: column; max-width: 100%;
+  max-height: max(172px, calc((100dvh - var(--header-height) - var(--page-gutter)) / 2 - 100px));
 }
+.volta-popup .pin-status {
+  padding-right: 28px; margin-bottom: 4px; font-size: 10px; line-height: 1.35;
+  letter-spacing: .08em; font-weight: 800; text-transform: uppercase;
+}
+.volta-popup .pin-title { padding-right: 28px; flex: none; }
+.volta-popup .pin-facts { min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin-bottom: 6px; }
+.volta-popup .pin-row {
+  display: grid; grid-template-columns: 90px 1fr; gap: 8px; padding: 2px 0;
+  font-size: 12px; line-height: 1.4;
+}
+.volta-popup .pin-row > span { color: var(--muted); }
+.volta-popup .volta-pin-card a { line-height: 1.25; }
+.volta-popup .maplibregl-popup-close-button { width: 44px; height: 44px; font-size: 22px; }
 .maplibregl-popup-tip {
   border-top-color: var(--surface) !important;
   border-bottom-color: var(--surface) !important;
@@ -603,8 +602,8 @@
   left: calc(var(--discovery-width) + var(--page-gutter) + 16px); right: var(--page-gutter);
   overflow: hidden; border-radius: 24px; border: 1px solid var(--border); }
 .discovery-search { flex: none; padding: 24px 24px 16px; border-bottom: 1px solid var(--border); }
-.discovery-title { font-size: 34px; font-weight: 750; line-height: 1.08; letter-spacing: 0; text-wrap: auto; }
-.discovery-intro { color: var(--muted); font-size: 13px; line-height: 1.55; margin: 12px 0 0; padding-bottom: 22px; }
+.discovery-title { font-size: 28px; font-weight: 750; line-height: 1.15; letter-spacing: 0; text-wrap: auto; }
+.discovery-intro { color: var(--muted); font-size: 13px; line-height: 1.55; margin: 6px 0 0; padding-bottom: 16px; }
 /* Pinned inside the result scroller: the count and refresh stay in view, a hairline
    appears only once results scroll beneath it. */
 .results-heading { position: sticky; top: 0; z-index: 5; display: flex; align-items: center;
@@ -626,7 +625,17 @@
 .region-nav button:hover:not([aria-pressed='true']) { background: var(--surface-2); }
 .area-search { top: calc(var(--header-height) + 84px); right: calc(var(--page-gutter) + 16px); }
 .maplibregl-ctrl-group { overflow: hidden; border-radius: 12px !important; box-shadow: var(--shadow-sm) !important; }
-.maplibregl-ctrl-group button { width: 44px; height: 44px; }
+.discovery-map .maplibregl-ctrl-group button { width: 44px; height: 44px; }
+.map-warning {
+  position: absolute; z-index: 24; top: calc(var(--header-height) + 82px);
+  left: calc(var(--discovery-width) + var(--page-gutter) + 32px);
+  display: flex; align-items: center; gap: 12px; max-width: min(340px, calc(100vw - 24px));
+  padding: 4px 6px 4px 14px; border-radius: 16px; font-size: 13px;
+}
+.map-warning button {
+  flex: none; min-height: 44px; padding: 0 12px; border-radius: 12px;
+  background: var(--brand); color: var(--brand-contrast); font-weight: 650;
+}
 @media (max-width: 1100px) and (min-width: 768px) {
   :root { --discovery-width: 380px; --page-gutter: 16px; }
   .app-header { gap: 20px; }
@@ -641,7 +650,19 @@
   .feedback-button { padding: 0 10px; }
   .brand-lockup { font-size: 21px; }
   .brand-lockup img { width: 30px; height: 30px; }
-  .discovery-map { top: var(--header-height); bottom: calc(100dvh - var(--mobile-sheet-top)); left: 0; right: 0; border: 0; border-radius: 0; overflow: visible; }
+  .discovery-map { top: var(--header-height); bottom: calc(100dvh - var(--mobile-sheet-top)); left: 0; right: 0; border: 0; border-radius: 0; }
+  /* Dock below the pin. A free-floating balloon can cover List, search or zoom. */
+  .discovery-map .volta-popup {
+    top: auto; bottom: 8px; left: 12px; transform: none !important;
+    max-width: calc(100% - 78px) !important;
+  }
+  .volta-popup .maplibregl-popup-tip { display: none; }
+  .volta-popup .volta-pin-card {
+    max-height: clamp(156px, calc((var(--mobile-sheet-top) - var(--header-height)) / 2 - 56px), 220px);
+  }
+  .volta-popup .pin-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .map-warning { top: calc(var(--header-height) + 68px); left: 12px; }
+  [data-view='list'] .map-warning { display: none; }
   .discovery-panel { top: var(--mobile-sheet-top); bottom: 0; left: 0; right: 0; width: auto;
     border-radius: 24px 24px 0 0; border-bottom: 0; box-shadow: 0 -8px 28px -22px var(--fg); }
   .discovery-title, .discovery-intro { display: none; }

@@ -294,6 +294,23 @@ class AgentMcpHttpTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ honesty
 
+    def test_find_preserves_tier_then_distance_for_matching_and_unconfirmed_connectors(self) -> None:
+        self.upstream = [live_row("live-go", lat=39.50, lon=ORIGIN_LON, price=0.20)]
+        for prefix, labels, direction in (("listed", ["CCS2"], 1), ("unknown", [], -1)):
+            self.leads.extend([
+                lead_row(prefix + "-free", lat=ORIGIN_LAT + direction * 0.081, lon=ORIGIN_LON,
+                         price=0, labels=labels, reliability="directory"),
+                lead_row(prefix + "-near", lat=ORIGIN_LAT + direction * 0.0009, lon=ORIGIN_LON,
+                         price=0.10, labels=labels, reliability="official-cheap"),
+                lead_row(prefix + "-unpriced", lat=ORIGIN_LAT + direction * 0.005, lon=ORIGIN_LON,
+                         price=None, labels=labels),
+            ])
+        found = self.find(radius_km=10, connector="CCS2")
+        self.assertEqual([s["id"] for s in found["chargers"]],
+                         ["live-go", "listed-near", "listed-free", "listed-unpriced"])
+        self.assertEqual([s["id"] for s in found["connector_unconfirmed"]],
+                         ["unknown-near", "unknown-free", "unknown-unpriced"])
+
     def test_find_orders_by_honesty_then_distance_and_never_promotes_leads(self) -> None:
         self.upstream = [
             live_row("live-go-far", lat=39.49, lon=-0.37),

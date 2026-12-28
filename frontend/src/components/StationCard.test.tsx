@@ -15,7 +15,7 @@ const row = (overrides: Partial<Station> = {}): Station => ({
   parking: { paid: true, label: 'Paid parking', note: 'Parking costs extra.' },
   claim_conflict: { summary: 'Check both sources.' },
   pricing: [{ price: 0.22, valid_from: '00:00', valid_until: '08:00' }],
-  price_window_status: { label: '€0.22/kWh · 00:00–08:00', is_currently_within_standard: false },
+  price_window_status: { label: '€0.22/kWh · 00:00–08:00', is_currently_within_standard: true },
   ...overrides,
 })
 
@@ -33,7 +33,8 @@ describe('compact station cards', () => {
 
   it('keeps all conditions available even when deferred source details are pending', () => {
     const client = new QueryClient()
-    const markup = renderToStaticMarkup(<QueryClientProvider client={client}><StationDetails st={row({ detail_snapshot: 'pending' })} /></QueryClientProvider>)
+    const markup = renderToStaticMarkup(<QueryClientProvider client={client}><StationDetails st={row({ detail_snapshot: 'pending',
+      price_window_status: { label: '€0.22/kWh · 00:00–08:00', is_currently_within_standard: false } })} /></QueryClientProvider>)
     for (const text of ['Restricted', 'Members only.', 'Sources disagree', 'Paid parking', 'Parking costs extra.', 'Price window, not active now:', '00:00–08:00']) expect(markup).toContain(text)
     client.clear()
   })
@@ -43,7 +44,7 @@ describe('compact station cards', () => {
     { status: 'OUT_OF_SERVICE' },
     { status: 'OUTOFORDER' },
     { decision: { level: 'avoid', label: 'Unavailable', reason: 'Source reports an outage.' } },
-    { lead: false, connector_summary: { total: 2, out_of_service: 2 } },
+    { lead: false, verification: { live_verified: true }, connector_summary: { total: 2, out_of_service: 2 } },
   ])('prioritizes an out-of-service warning above other cautions', overrides => {
     expect(cardCautions(row(overrides))[0].label).toBe('Out of service')
   })
