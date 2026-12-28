@@ -1,7 +1,9 @@
 """Public reference prices through the real Spain adapters and both merge stages."""
+import gzip
 import io
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -16,13 +18,36 @@ from test_ingest_tariff_conflicts import CANARIAS, REVE, record
 from test_tenerife_sources import reve_pages, reve_row
 
 
-def osm(**tags):
-    node = {"type": "node", "id": 17, "lat": 39.47, "lon": -0.37,
+def osm(node_id=17, **tags):
+    node = {"type": "node", "id": node_id, "lat": 39.47, "lon": -0.37,
             "tags": {"amenity": "charging_station", "socket:type2": "1", **tags}}
     rows = []
     with patch.object(ing, "spain_tiles", return_value=[(39, -1, 40, 0)]), \
             patch.object(ing, "osm_fetch_box", return_value=([(node, None)], [])):
         ing.source_osm(rows)
+    return rows[0]
+
+
+def ocm(poi_id, cost, usage="Public"):
+    poi = {"ID": poi_id, "UsageCost": cost, "UsageType": {"Title": usage},
+           "AddressInfo": {"Title": "Test", "Latitude": 39.47, "Longitude": -0.37},
+           "Connections": [{"ConnectionType": {"Title": "Type 2"}, "PowerKW": 22}]}
+    rows = []
+    with tempfile.TemporaryDirectory() as cache, patch.object(ing, "CACHE", Path(cache)), \
+            patch.object(ing, "cached_fetch", return_value=None):
+        with gzip.open(ing.CACHE / "ocm_poi.json.gz", "wt", encoding="utf-8") as file:
+            file.write(json.dumps(poi) + "\n")
+        ing.source_openchargemap(rows)
+    return rows[0]
+
+
+def municipal(*sockets):
+    features = [{"geometry": {"x": -.37, "y": 39.47},
+                 "attributes": {"emplazamie": "Test", "precio__iv": "0,19 €/kWh", **socket}}
+                for socket in sockets]
+    rows = []
+    with patch.object(ing, "cached_fetch", return_value=json.dumps({"features": features}).encode()):
+        ing.source_valencia_municipal(rows)
     return rows[0]
 
 
@@ -49,6 +74,116 @@ def reve(ac, dc=None, **restrictions):
 
 def parse(row):
     return ing.parse_mapareve_public_pages(reve_pages([row]))[0]
+
+
+class AdapterEvidenceTests(unittest.TestCase):
+    def test_committed_municipal_power_quotes_are_not_energy_prices(self):
+        data = json.loads((ROOT / "data/free_intelligence.json").read_text(encoding="utf-8"))
+        rows = [r for r in data["records"] if r["source"] == "València OpenData"]
+        self.assertEqual(len(rows), 12)
+        self.assertTrue(all("€/kWp" in r["raw"]["items"][0]["precio__iv"] for r in rows))
+        self.assertEqual([r["price_min"] for r in rows if reference_prices(r)], [])
+
+    def test_municipal_price_must_be_a_real_euro_energy_quote(self):
+        for quote in ("0,19 €/kWp", "0.19 EUR/kW", "0.19 €/kVA", "0.19/kWh USD"):
+            with self.subTest(quote=quote):
+                row = municipal({"precio__iv": quote})
+                self.assertEqual(reference_prices(merge(row)), [])
+                self.assertNotIn("kWh-equivalent", row["sources"][0]["evidence"])
+                if row["price_min"] is not None:
+                    self.assertIn(quote, row["charge_claim"]["summary"])
+        self.assertEqual(reference_prices(merge(municipal({"potenc_ia": "7,5 kW dia"}))), [.19])
+
+    def test_municipal_conditions_survive_grouping_and_summary(self):
+        for socket in ({"observacio": "Carga lenta nocturna"}, {"observacio": "Overnight charging"},
+                       {"potenc_ia": "Según produccion\nFV"}, {"observacio": "Solar PV dependent"},
+                       {"observacio": "Carga depende de la disponibilidad del sol"},
+                       {"observacio": "No disponible"}, {"observacio": "Fuera de servicio"}):
+            with self.subTest(socket=socket):
+                row = merge(municipal({}, {}, {}, socket))
+                self.assertEqual(row["price_min"], .19)
+                self.assertEqual(reference_prices(row), [])
+                self.assertEqual(row["resolved_tariff"]["rates"][0]["eligibility"], "conditional")
+        self.assertEqual(reference_prices(merge(municipal({}, {}, {}, {"precio__iv": "0,19 €/kWp"}))), [])
+
+    def test_legacy_municipal_evidence_and_status_can_veto_a_clean_summary(self):
+        row = municipal({})
+        row.pop("resolved_tariff", None)
+        for status, note in (("VERIFY", ""), ("NON_OPERATIONAL", ""), ("OPEN", "No disponible"),
+                             ("OPEN", "Carga lenta nocturna"), ("OPEN", "0.19 €/kWp")):
+            with self.subTest(status=status, note=note):
+                row["sources"][0]["evidence"] = note
+                self.assertEqual(reference_prices({**row, "status": status}), [])
+        row["sources"][0]["evidence"] = "0.19 €/kWh-equivalent"
+        self.assertEqual(reference_prices({**row, "raw": {}}), [])
+
+    def test_ocpi_only_regular_or_ad_hoc_tariffs_are_public(self):
+        for kind in (None, "", "REGULAR", "AD_HOC_PAYMENT", "PROFILE_CHEAP", "PROFILE_FAST",
+                     "PROFILE_GREEN", "PROFILE_OTHER", "UNKNOWN"):
+            with self.subTest(kind=kind):
+                row = reve(.19, .45)
+                row["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]["type"] = kind
+                station = merge(parse(row))
+                self.assertEqual(station["price_min"], .19)
+                if kind in (None, "", "REGULAR", "AD_HOC_PAYMENT"):
+                    self.assertEqual(reference_prices(station), [.19, .45])
+                else:
+                    self.assertEqual(reference_prices(station), [.45])
+                    self.assertEqual(resolved_tariff(station)["rates"][0]["restrictions"]["tariff_type"], kind)
+
+    def test_restrictions_in_osm_notes_and_ocpi_alt_text(self):
+        for note in ("Recarga privada", "Privados", "Plazas privadas", "Uso privado", "Residentes",
+                     "Staff", "Empleados", "Trabajadores", "Tarifa valle", "Inicio de sesión 1 €",
+                     "Start fee 2 EUR", "+ 0,03 €/min", "0.02 EUR/minuto", "plus 2 cents per minute"):
+            for key in ("note", "description"):
+                with self.subTest(osm=note, key=key):
+                    self.assertEqual(reference_prices(merge(osm(charge="0.39 €/kWh", **{key: note}))), [])
+            with self.subTest(ocpi=note):
+                row = reve(.19, .45)
+                tariff = row["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]
+                tariff["tariff_alt_text"] = [{"language": "es", "text": note}]
+                self.assertEqual(reference_prices(merge(parse(row))), [.45])
+
+    def test_osm_vehicle_access_and_authentication_limits(self):
+        for key, value in (("motorcar", "private"), ("vehicle", "customers"), ("access", "employees"),
+                           ("access", "permit"), ("motor_vehicle", "residents"), ("access:charging_station", "staff"),
+                           ("authentication:membership_card", "only"), ("authentication:rfid", "required")):
+            with self.subTest(key=key, value=value):
+                row = merge(osm(charge="0.39 €/kWh", **{key: value}))
+                self.assertEqual(reference_prices(row), [])
+                self.assertEqual(resolved_tariff(row)["rates"][0]["restrictions"][key], value)
+        public = osm(charge="0.39 €/kWh", motorcar="yes", **{"authentication:membership_card": "yes"})
+        self.assertEqual(reference_prices(merge(public)), [.39])
+
+    def test_legacy_same_provider_uses_only_the_winning_url(self):
+        for primary, winner, expected in (
+            (osm(17, charge="0.39 €/kWh", fee="no"), osm(18, charge="0.39 €/kWh", access="customers"), []),
+            (osm(17, charge="0.39 €/kWh", fee="no"), osm(18, charge="0.39 €/kWh", access=" Customers "), []),
+            (ocm(101, "0.19 €/kWh"), ocm(102, "0.39 €/kWh"), [.39]),
+            (ocm(101, "0.39 €/kWh"), ocm(102, "0.39 €/kWh", "Public - Membership Required"), []),
+        ):
+            with self.subTest(source=primary["source"], evidence=winner["sources"][0]["evidence"]):
+                legacy = merge(primary, winner)
+                self.assertEqual(legacy["source_url"], primary["source_url"])
+                if primary["price_min"] == winner["price_min"]:
+                    # Model a legacy tie where the other POI supplied the selected quote.
+                    legacy["charge_claim"] = winner["charge_claim"]
+                self.assertEqual(legacy["charge_claim"]["url"], winner["source_url"])
+                self.assertEqual(legacy["price_min"], winner["price_min"])
+                legacy.pop("resolved_tariff")
+                for candidate in legacy["charge_price_claims"]:
+                    candidate.pop("resolved_tariff", None)
+                self.assertEqual(reference_prices(legacy), expected)
+                self.assertEqual(reference_prices(merge(legacy)), expected)
+
+    def test_legacy_osm_access_is_case_insensitive_without_raw_tags(self):
+        primary = osm(17, charge="0.19 €/kWh")
+        winner = osm(18, charge="0.39 €/kWh", access=" Customers ")
+        row = merge(primary, winner)
+        self.assertEqual(row["charge_claim"]["url"], winner["source_url"])
+        for key in ("raw", "resolved_tariff", "charge_price_claims"):
+            row.pop(key)
+        self.assertEqual(reference_prices(row), [])
 
 
 class TariffTests(unittest.TestCase):

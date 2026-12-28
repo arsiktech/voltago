@@ -1451,7 +1451,25 @@ def source_valencia_municipal(records: List[Dict[str, Any]]) -> None:
         price = min(item["prices"]) if item["prices"] else None
         obs = "; ".join(sorted(item["obs"]))
         status = "VERIFY" if "No disponible" in obs else "OPEN"
-        add_record(records, source="València OpenData", source_url=url, name=f"Municipal charger — {item['addr'].splitlines()[0]}", address=item["addr"], city="València", lat=lat, lon=lon, price_min=price, free_condition="Official city low-cost charger" if price is not None else "Official city charger", connector_labels=["Type 2"], max_power_kw=max(item["powers"]) if item["powers"] else None, status=status, reliability="official-cheap", evidence=f"València OpenData layer: {item['count']} socket(s), price {price} €/kWh-equivalent, notes: {obs}", parking_kind="street_or_municipal", parking_note="Municipal street/public charger; check regulated parking signs and charger app before leaving the car.", raw={"items": item["raw"][:3]}, source_artifact=fetch_artifact_or_none(source_fetch))
+        before = len(records)
+        add_record(
+            records, source="València OpenData", source_url=url,
+            name=f"Municipal charger — {item['addr'].splitlines()[0]}", address=item["addr"],
+            city="València", lat=lat, lon=lon, price_min=price, free_condition=obs or "Official city charger",
+            connector_labels=["Type 2"], max_power_kw=max(item["powers"]) if item["powers"] else None,
+            status=status, reliability="official-cheap",
+            evidence=f"València OpenData layer: {item['count']} socket(s), notes: {obs}",
+            parking_kind="street_or_municipal",
+            parking_note="Municipal street/public charger; check regulated parking signs and charger app before leaving the car.",
+            raw={"items": item["raw"][:3]}, source_artifact=fetch_artifact_or_none(source_fetch),
+        )
+        if len(records) > before and price is not None:
+            # Keep original units on the tariff, outside the discovery access classifier.
+            # Evaluate all sockets, even those beyond the stored sample of three.
+            row = records[-1]
+            quotes = sorted({a["precio__iv"] for a in item["raw"] if a.get("precio__iv")})
+            row["charge_claim"]["summary"] = " · ".join([*quotes, *sorted(item["obs"])])
+            row["resolved_tariff"] = resolved_tariff({**row, "raw": {"items": item["raw"]}})
 
 
 def nominatim_geocode(query: str) -> Tuple[Optional[float], Optional[float]]:

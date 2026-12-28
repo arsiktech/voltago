@@ -40,9 +40,18 @@ _QUOTE = re.compile(
 _CONDITION = re.compile(
     r"@|\d{1,2}:\d{2}|\b(?:members?(?:ship)?|subscribers?|subscription|customers?|clients?|"
     r"guests?|private|conditional|night|off[- ]peak|only|socios?|clientes?|abonad[oa]s?|"
-    r"suscripci[oó]n|nocturn[ao]|solo|s[oó]lo|m[ií]nim[oa]|hasta|desde)\b", re.I)
+    r"suscripci[oó]n|nocturn[ao]s?|overnight|s[oó]lo|m[ií]nim[oa]|hasta|desde|"
+    r"privad[oa]s?|residente?s?|staff|emplead[oa]s?|trabajador(?:as?|es)?|employees?|"
+    r"tarifa\s+valle|inicio\s+de\s+sesi[oó]n|start[- ]fee|(?:per|por)[ -]+min(?:ut[eo])?s?)\b|"
+    r"/\s*min(?:ut[eo])?s?\b", re.I)
+_MUNICIPAL_LIMIT = re.compile(
+    r"\b(?:solar|sol|FV|PV|fotovoltaic[oa]|no\s+disponible|fuera\s+de\s+servicio|"
+    r"no\s+operativ[oa]|unavailable|non[-_ ]?operational|out of service)\b", re.I)
+_NON_ENERGY_UNIT = re.compile(r"/\s*(?!kW\s*h\b)(?:[kMG]?W[ph]?|[kMG]?VA)\b", re.I)
 _INVALID = re.compile(r"[<>≤≥−$£¥]|(?:^|\s|€)-\s*\d|\b(?:USD|MXN|GBP|CAD|CHF|AUD)\b", re.I)
-_ACCESS = {"private", "restricted", "customer", "customers", "members", "destination", "no"}
+_ACCESS = {"private", "restricted", "customer", "customers", "member", "members", "membership",
+           "destination", "no", "permit", "employee", "employees", "staff", "resident", "residents",
+           "delivery", "authorized", "authorised", "permit_holders"}
 
 
 def _number(value):
@@ -113,6 +122,8 @@ def ocpi_energy_components(connector, label, evse_id) -> Iterator[tuple[float, E
         parts = [(element, pc) for element in elements if isinstance(element, dict)
                  for pc in element.get("price_components") or [] if isinstance(pc, dict)]
         common = {**_restrictions(connector), **_restrictions(wrapper), **_restrictions(tariff)}
+        if tariff.get("type") not in (None, "", "REGULAR", "AD_HOC_PAYMENT"):
+            common["tariff_type"] = tariff["type"]
         fees = [pc["type"] for _, pc in parts if str(pc.get("type")).upper() in
                 {"TIME", "PARKING_TIME", "FLAT", "MINIMUM"} and _number(pc.get("price")) != 0]
         if fees:
@@ -133,16 +144,16 @@ def ocpi_energy_components(connector, label, evse_id) -> Iterator[tuple[float, E
                                connector_id=connector.get("id"), tariff_id=tariff.get("id"))
 
 
-def _text_terms(row, source, value, evidence):
+def _text_terms(raw, source, value, evidence):
     """Check original tags before a generated charge summary can hide them."""
-    raw = row.get("raw") or {}
-    if source != row.get("source") and row.get("source"):
-        raw = {}  # e.g. DGT location with an OSM price
     tags = {**raw.get("tags"), **raw} if isinstance(raw.get("tags"), dict) else raw
     terms = {k: v for k, v in tags.items() if k.endswith(":conditional") and v}
-    for key in ("access", "access:charging_station"):
-        if str(tags.get(key) or "").lower() in _ACCESS:
-            terms[key] = tags[key]
+    for key, tag in tags.items():
+        if key in ("access", "access:charging_station", "motorcar", "motor_vehicle", "vehicle"):
+            if any(part.strip().lower() in _ACCESS for part in str(tag).split(";")):
+                terms[key] = tag
+        elif key.startswith("authentication:") and str(tag).strip().lower() in {"only", "required", "mandatory"}:
+            terms[key] = tag
     if "openchargemap" not in source.casefold():
         text = tags.get("charge")
         if not text and not tags:
@@ -150,9 +161,11 @@ def _text_terms(row, source, value, evidence):
             match = re.search(r"\bcharge=(.*?); access=([^;]*)", evidence)
             if match:
                 text = match[1]
-                if match[2] in _ACCESS:
-                    terms["access"] = match[2]
-        notes = " ".join(str(tags.get(k) or "") for k in ("description", "note", "payment:app"))
+                access = match[2].strip().lower()
+                if access in _ACCESS:
+                    terms["access"] = access
+        notes = " ".join(str(v) for k, v in tags.items()
+                         if k.split(":")[0] in ("description", "note") or k == "payment:app")
         if _CONDITION.search(notes):
             terms["conditional_note"] = True
         text = text or tags.get("fee:conditional") or notes
@@ -177,20 +190,57 @@ def _text_terms(row, source, value, evidence):
     return True, terms
 
 
-def _scalar_rate(row, source, value, evidence):
+def _municipal_terms(row, raw, value, evidence):
+    """The city groups sockets by address. Only the original price column proves the unit."""
+    terms = {}
+    if str(row.get("status") or "").upper() not in ("OPEN", "AVAILABLE", "OPERATIONAL"):
+        terms["status"] = row.get("status") or "unknown"
+    if row.get("source_reported_unavailable"):
+        terms["unavailable"] = True
+    prices = []
+    valid = True
+    notes = [evidence]
+    for item in raw.get("items") or []:
+        if not isinstance(item, dict):
+            valid = False
+            continue
+        notes.extend(str(item.get(k) or "") for k in ("observacio", "potenc_ia", "tipo_carga", "status"))
+        text = str(item.get("precio__iv") or "").strip()
+        if not text:
+            continue
+        quote = _QUOTE.fullmatch(text)
+        if not quote or not ("€" in text or "EUR" in text.upper()):
+            valid = False
+        else:
+            prices.append(_number(next(g for g in quote.groups() if g)))
+    if any(_INVALID.search(note) or _NON_ENERGY_UNIT.search(note) for note in notes):
+        valid = False
+    if any(_CONDITION.search(note) or _MUNICIPAL_LIMIT.search(note) for note in notes):
+        terms["conditional_note"] = True
+    return valid and value in prices, terms
+
+
+def _scalar_rate(row, source, url, value, evidence):
     claim = row.get("charge_claim") or {}
     details = row.get("tariff_details") or {}
     valid = _eur_energy(row, claim, details) and str(row.get("price_currency", "EUR")).upper() == "EUR"
     terms = {**_restrictions(row), **_restrictions(claim), **_restrictions(details)}
-    raw = row.get("raw") or {}
-    if source == row.get("source"):
-        valid = valid and _eur_energy(raw)
+    # Two nodes or POIs from the same feed can share a station. Only the
+    # primary URL owns raw. A different winner must use its own evidence.
+    raw = {}
+    if source == row.get("source") and url == row.get("source_url"):
+        raw = row.get("raw") or {}
+    valid = valid and _eur_energy(raw)
     if "openstreetmap" in source.casefold() or "openchargemap" in source.casefold() or source.lower() == "osm":
-        quoted, conditions = _text_terms(row, source, value, evidence)
+        quoted, conditions = _text_terms(raw, source, value, evidence)
+        valid = valid and quoted
+        terms.update(conditions)
+    elif source == "València OpenData" and value:
+        quoted, conditions = _municipal_terms(row, raw, value, evidence)
         valid = valid and quoted
         terms.update(conditions)
     summary = str(claim.get("summary") or row.get("free_condition") or "")
-    if value and (_INVALID.search(summary) or re.search(r"/\s*kW\b(?!\s*h\b)", summary, re.I)):
+    if value and (_INVALID.search(summary) or _NON_ENERGY_UNIT.search(summary)):
         valid = False
     if _CONDITION.search(summary) or "conditional" in source.casefold():
         terms["conditional_summary"] = True
@@ -293,7 +343,7 @@ def resolved_tariff(row: dict, *, rates: list[EnergyRate] | None = None) -> Reso
                 and source == row.get("source") and url == row.get("source_url") and (not sources or evidence)):
             fetched_at = row.get("source_fetched_at")
         if rates is None:
-            rates = [_scalar_rate(row, source, value, evidence.get("evidence") or "")]
+            rates = [_scalar_rate(row, source, url, value, evidence.get("evidence") or "")]
     site = _site_terms(row)
     if site:
         rates = [{**rate, "eligibility": "conditional" if rate["eligibility"] == "eligible" else rate["eligibility"],
