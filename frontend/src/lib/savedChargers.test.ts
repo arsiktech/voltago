@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { changeSaved, readSaved, readSignedIn, savedAbsenceText, toggleSaved, writeSaved, writeSignedIn, type SavedCharger } from './savedChargers'
+import { changeSaved, readSaved, readSignedIn, savedAbsenceText, savedResults, toggleSaved, writeSaved, writeSignedIn, type SavedCharger } from './savedChargers'
 
 function memory(): Storage {
   const data = new Map<string, string>()
@@ -16,6 +16,15 @@ function memory(): Storage {
 const charger = (id: string, name = id): SavedCharger => ({ id, name, city: 'Valencia' })
 
 describe('saved chargers', () => {
+  it('supports recent saves and optional filtered finder order without changing storage', () => {
+    const saved = [charger('lead'), charger('absent'), charger('live')]
+    const results = [charger('live'), charger('other'), charger('lead')]
+    expect(savedResults(results, saved, false)).toEqual([results[0], results[2]])
+    expect(savedResults(results, saved, true)).toEqual([results[2], results[0]])
+    expect(saved.map(item => item.id)).toEqual(['lead', 'absent', 'live'])
+    expect(results.map(item => item.id)).toEqual(['live', 'other', 'lead'])
+  })
+
   it('starts unsigned-in with an empty list', () => {
     const storage = memory()
     expect(readSignedIn(storage)).toBe(false)
@@ -24,7 +33,7 @@ describe('saved chargers', () => {
 
   it('keeps sign-in and saved chargers in the supplied storage', () => {
     const storage = memory()
-    writeSignedIn(storage, true)
+    expect(writeSignedIn(storage, true)).toBe(true)
     writeSaved(storage, [charger('a', 'Harbor')])
     expect(readSignedIn(storage)).toBe(true)
     expect(readSaved(storage)).toEqual([charger('a', 'Harbor')])
@@ -57,6 +66,7 @@ describe('saved chargers', () => {
   it('reports a failed write so the next change can use the in-memory list', () => {
     const storage = memory()
     storage.setItem = () => { throw new Error('Quota exceeded') }
+    expect(writeSignedIn(storage, true)).toBe(false)
     expect(writeSaved(storage, [charger('a')])).toBe(false)
   })
 

@@ -62,6 +62,12 @@ const station = {
     await details.click();
     await card.getByRole('button', { name: 'Retry details' }).waitFor();
     assert.equal(await card.getByText('Full deferred evidence confirmed.').count(), 0, 'failed refresh must not present cached full evidence');
+    await card.getByRole('button', { name: 'Retry details' }).press('Escape');
+    assert.equal(await details.getAttribute('aria-expanded'), 'false');
+    assert(await details.evaluate(el => document.activeElement === el), 'Escape inside evidence restores its opener');
+    await card.getByRole('button', { name: 'Retry details' }).waitFor({ state: 'detached' });
+    await details.press('Enter');
+    await card.getByRole('button', { name: 'Retry details' }).waitFor();
     outcome = 'success';
     await card.getByRole('button', { name: 'Retry details' }).click();
     await card.getByText('Full deferred evidence confirmed.').waitFor();

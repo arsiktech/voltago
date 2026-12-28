@@ -69,6 +69,7 @@ export function FilterRail({
   const dialogId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const openerRef = useRef<HTMLButtonElement | null>(null)
+  const allFiltersRef = useRef<HTMLButtonElement>(null)
   const priceRef = useRef<HTMLInputElement>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
   // Leads is default-on. Count deviations, including turning it off, so hidden
@@ -123,6 +124,7 @@ export function FilterRail({
           {filters.maxPrice === null ? 'No charging price limit' : filters.maxPrice === 0 ? 'Free charging only' : `Maximum €${filters.maxPrice.toFixed(2)} per kWh`}
         </span>
         <button
+          ref={allFiltersRef}
           type="button"
           className="ml-auto inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-border-strong bg-surface px-2.5 text-xs font-semibold text-fg transition-colors hover:bg-surface-2"
           aria-haspopup="dialog"
@@ -141,15 +143,36 @@ export function FilterRail({
         </button>
       </div>
       {dirty && onReset && (
-        <div className="flex items-center justify-between gap-3 pt-1 text-xs text-muted">
+        <div className="filter-summary flex items-center justify-between gap-3 pt-1 text-xs text-muted">
           <span className={hiddenCount ? 'sr-only' : undefined}>{changedCount} {changedCount === 1 ? 'filter' : 'filters'} changed</span>
-          {hiddenCount > 0 && <span className="min-w-0">
-            {changed.map(({ key, label }) => key === 'leads' ? 'No leads' : label).join(' · ')}
-          </span>}
+          {hiddenCount > 0 && (
+            <div className="flex min-w-0 gap-1 overflow-x-auto overscroll-contain">
+              {changed.map(({ key, label }) => {
+                const name = key === 'leads' ? 'No leads' : label
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    aria-label={`Remove ${name} filter`}
+                    onClick={() => {
+                      onToggle(key)
+                      allFiltersRef.current?.focus()
+                    }}
+                    className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-xl px-2 font-semibold text-fg hover:bg-surface-2 focus-visible:-outline-offset-2"
+                  >
+                    {name} <X size={14} aria-hidden="true" />
+                  </button>
+                )
+              })}
+            </div>
+          )}
           <button
             type="button"
             aria-label="Clear all filters"
-            onClick={onReset}
+            onClick={() => {
+              onReset()
+              allFiltersRef.current?.focus()
+            }}
             className="min-h-11 shrink-0 rounded-lg px-1 font-medium text-fg underline decoration-border-strong underline-offset-4 hover:decoration-fg"
           >
             Clear filters

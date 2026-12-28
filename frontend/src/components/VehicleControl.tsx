@@ -23,11 +23,22 @@ function readCallback(): string | null {
   return result === 'connected' || result === 'error' ? result : null
 }
 
-export function VehicleControl() {
+export function VehicleControl({ onCoverFinder }: { onCoverFinder: (covered: boolean) => void }) {
   const garage = useVehicleGarage()
   const [callbackResult, setCallbackResult] = useState(readCallback)
   const [open, setOpen] = useState(Boolean(callbackResult))
   const opener = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const phone = window.matchMedia('(max-width: 767px)')
+    const sync = () => onCoverFinder(phone.matches)
+    sync()
+    phone.addEventListener('change', sync)
+    return () => {
+      phone.removeEventListener('change', sync)
+      onCoverFinder(false)
+    }
+  }, [open, onCoverFinder])
   useEffect(() => {
     const url = new URL(window.location.href)
     const result = url.searchParams.get('vehicle_connection')
@@ -42,7 +53,7 @@ export function VehicleControl() {
     : vehicle?.batteryPercent === null || !vehicle ? null : `${Math.round(vehicle.batteryPercent)}%`
   return <>
     <button ref={opener} type="button" className="ev-header-control" aria-expanded={open}
-      aria-controls="vehicle-panel" aria-haspopup="dialog" onClick={() => setOpen((value) => !value)}>
+      aria-controls={open ? 'vehicle-panel' : undefined} aria-haspopup="dialog" onClick={() => setOpen((value) => !value)}>
       <CarFront size={18} aria-hidden="true" /><span>Your EV</span>
       {summary && <span className="ev-header-percent" title={vehicle?.source.mode === 'manual' ? 'Manual battery reading' : undefined}>{summary}</span>}
     </button>

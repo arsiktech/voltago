@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { MapPin, Search, X } from 'lucide-react'
 import { useGeocode } from '../lib/api'
@@ -7,29 +7,36 @@ import { chosenPlaceText } from '../lib/chosenPlaceText'
 import { fadeSlide, popIn, quickEase } from '../lib/motion'
 
 export function SearchBar({
+  ref,
+  inputId,
   value,
   onChange,
   onPlaceSelect,
 }: {
+  ref?: RefObject<HTMLInputElement | null>
+  /** Supply an ID when the page provides its own visible label. */
+  inputId?: string
   value: string
   onChange: (v: string) => void
   onPlaceSelect?: (r: GeocodeResult) => void
 }) {
   const reduceMotion = useReducedMotion()
   const [focused, setFocused] = useState(false)
-  const inputRef = useRef<HTMLInputElement>(null)
+  const localRef = useRef<HTMLInputElement>(null)
+  const inputRef = ref ?? localRef
+  const listRef = useRef<HTMLUListElement>(null)
   // "/" jumps to search from anywhere that is not already a text field.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return
       const target = e.target as HTMLElement | null
-      if (target?.closest('input, textarea, select, [contenteditable="true"], dialog')) return
+      if (target?.closest('input, textarea, select, [contenteditable="true"], dialog, [role="dialog"]')) return
       e.preventDefault()
       inputRef.current?.focus()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [inputRef])
   const listId = `home-place-results-${useId().replace(/:/g, '')}`
   const query = value.trim()
   const [settledQuery, setSettledQuery] = useState('')
@@ -40,8 +47,8 @@ export function SearchBar({
   const waitingForInput = query.length >= 3 && query !== settledQuery
   // Switch away from the previous query immediately: its request is cancelled and
   // its suggestions cannot be selected while the next city is still being typed.
-  const geo = useGeocode(waitingForInput ? '' : query)
-  const results = geo.data?.results ?? []
+  const geo = useGeocode(waitingForInput ? '' : query, focused)
+  const results = geo.isError ? [] : geo.data?.results ?? []
   const [activeOption, setActiveOption] = useState({ value, resultCount: results.length, index: results.length ? 0 : -1 })
   const optionScopeChanged = activeOption.value !== value || activeOption.resultCount !== results.length
   const activeIndex = optionScopeChanged ? (results.length ? 0 : -1) : activeOption.index
@@ -55,11 +62,21 @@ export function SearchBar({
     Boolean(onPlaceSelect) &&
     focused &&
     value.trim().length >= 3 &&
-    (waitingForInput || results.length > 0 || geo.isFetching || geo.isFetched || geo.isError)
+    (waitingForInput || results.length > 0 || geo.isFetching || geo.isFetched || geo.isError || geo.isPaused)
+
+  // DOM focus stays on the combobox. Scroll only its listbox, never the map sheet.
+  useLayoutEffect(() => {
+    const list = listRef.current
+    const item = list?.querySelector<HTMLElement>('[aria-selected=true]')
+    if (!list || !item) return
+    const bottom = item.offsetTop + item.offsetHeight
+    if (item.offsetTop < list.scrollTop) list.scrollTop = item.offsetTop
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight
+  }, [showDrop, activeIndex, value])
 
   const pick = (r: GeocodeResult) => {
-    onPlaceSelect?.(r)
     onChange(chosenPlaceText(r.name, value))
+    onPlaceSelect?.(r)
     setActiveIndex(-1)
     setFocused(false)
   }
@@ -76,14 +93,17 @@ export function SearchBar({
       </motion.span>
       <input
         ref={inputRef}
+        id={inputId}
         value={value}
         onChange={(e) => {
           onChange(e.target.value)
           setFocused(true)
         }}
         onFocus={() => setFocused(true)}
+        onClick={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return
           if (e.key === 'ArrowDown' && results.length > 0) {
             e.preventDefault()
             setFocused(true)
@@ -92,6 +112,12 @@ export function SearchBar({
             e.preventDefault()
             setFocused(true)
             setActiveIndex(!showDrop || activeIndex <= 0 ? results.length - 1 : activeIndex - 1)
+          } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && query.length >= 3 && !showDrop) {
+            e.preventDefault()
+            setFocused(true)
+          } else if (e.key === 'Enter' && showDrop && geo.isError && !geo.isFetching) {
+            e.preventDefault()
+            void geo.refetch()
           } else if (e.key === 'Enter' && showDrop && results[activeIndex >= 0 ? activeIndex : 0]) {
             e.preventDefault()
             pick(results[activeIndex >= 0 ? activeIndex : 0])
@@ -100,7 +126,8 @@ export function SearchBar({
           }
         }}
         placeholder="Search a city or address"
-        aria-label="Enter home address or city"
+        aria-label={inputId ? undefined : 'Enter home address or city'}
+        aria-keyshortcuts="/"
         role="combobox"
         aria-autocomplete="list"
         aria-expanded={showDrop}
@@ -114,7 +141,10 @@ export function SearchBar({
         {value && (
           <motion.button
             type="button"
-            onClick={() => onChange('')}
+            onClick={() => {
+              onChange('')
+              inputRef.current?.focus()
+            }}
             aria-label="Clear search"
             variants={popIn(Boolean(reduceMotion), 0.9)}
             initial="hidden"
@@ -130,24 +160,22 @@ export function SearchBar({
       {/* Dismiss synchronously: exiting options must not remain clickable or
           selectable after aria-expanded becomes false. Keep the entrance motion. */}
       {showDrop && (
-          <motion.ul
-            id={listId}
-            role="listbox"
-            aria-label="Home area suggestions"
-            variants={fadeSlide(Boolean(reduceMotion), 6)}
-            initial="hidden"
-            animate="show"
-            className="bg-surface absolute inset-x-0 top-[calc(100%+6px)] z-30 max-h-72 overflow-auto rounded-xl border border-border p-1 shadow-[var(--shadow-lg)]"
-          >
-            {(waitingForInput || geo.isFetching) && results.length === 0 && (
-              <li className="px-3 py-2.5 text-xs text-muted">Searching…</li>
-            )}
-            {geo.isError && !geo.isFetching && (
-              <li className="px-3 py-2.5 text-xs text-muted">Place search is unavailable. Try again.</li>
-            )}
-            {!geo.isError && geo.isFetched && !geo.isFetching && results.length === 0 && (
-              <li className="px-3 py-2.5 text-xs text-muted">No matching home area found.</li>
-            )}
+        <motion.div
+          variants={fadeSlide(Boolean(reduceMotion), 6)}
+          initial="hidden"
+          animate="show"
+          className="place-suggestions bg-surface absolute inset-x-0 top-[calc(100%+6px)] z-30 rounded-xl border border-border shadow-[var(--shadow-lg)]"
+        >
+          {!results.length && (
+            <div role="status" className="px-3 py-2.5 text-xs text-muted">
+              {waitingForInput || geo.isFetching ? 'Searching…'
+                : geo.isPaused ? 'Offline. Reconnect to search for places.'
+                : geo.isError ? 'Place search is unavailable. Press Enter to retry.'
+                : 'No matching home area found. Try a town or a shorter address.'}
+            </div>
+          )}
+          <ul ref={listRef} id={listId} role="listbox" aria-label="Place suggestions"
+            className="relative max-h-72 overflow-auto overscroll-contain rounded-xl p-1 empty:p-0">
             {results.map((r, i) => (
               <motion.li
                 key={`${r.lat},${r.lon},${i}`}
@@ -156,7 +184,7 @@ export function SearchBar({
                 aria-selected={activeIndex === i}
                 onPointerDown={(e) => e.preventDefault()}
                 onClick={() => pick(r)}
-                onMouseEnter={() => setActiveIndex(i)}
+                onMouseMove={() => { if (i !== activeIndex) setActiveIndex(i) }}
                 initial={reduceMotion ? { opacity: 0 } : { opacity: 0, x: -4 }}
                 animate={{ opacity: 1, x: 0 }}
                 transition={{ duration: 0.14, delay: Math.min(i, 4) * 0.025 }}
@@ -169,7 +197,8 @@ export function SearchBar({
                 </span>
               </motion.li>
             ))}
-          </motion.ul>
+          </ul>
+        </motion.div>
       )}
     </div>
   )

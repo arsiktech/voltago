@@ -2,8 +2,8 @@
 /* Browser-rendered keyboard focus walk for the Volta React SPA (MapLibre backdrop + panel).
  *
  * Ported from the retired static-shell contract. Protected behaviors:
- *  - Search-first tab order: brand -> theme -> region choices -> search -> location ->
- *    quick price choices -> All filters -> refresh -> station cards ->
+ *  - Search-first tab order: brand -> Your EV -> theme -> region choices -> search -> location ->
+ *    quick price choices -> All filters -> Saved -> List/Map -> refresh -> station cards ->
  *    per-card actions (Open in Maps, optional public Start/check before Details).
  *  - First Tab lands on the brand home link, followed by the discovery controls; the map
  *    backdrop (MapLibre canvas, zoom controls, attribution — all inside the
@@ -36,7 +36,9 @@ function classifyActiveElement() {
   if (aria === "Volta Go home") return { label: "brand", text };
   if (el.closest?.('nav[aria-label="Explore a region"]')) return { label: `region:${text}`, text };
   if (el.hasAttribute("data-price-filter")) return { label: "price:open", text };
-  if (el.getAttribute("aria-haspopup") === "dialog") return { label: "filters:open", text };
+  if (el.matches('button.ev-header-control[aria-haspopup="dialog"]') && text.startsWith("Your EV")) return { label: "vehicle", text };
+  if (el.matches('button[aria-haspopup="dialog"]') && text.startsWith("All filters")) return { label: "filters:open", text };
+  if (el.matches('.results-heading button[aria-pressed]') && text === "Saved") return { label: "saved", text };
   if (aria === "Use my location") return { label: "locate", text };
   if (aria === "Refresh live data" || aria === "Refresh known charger leads") return { label: "refresh", text };
   if (aria.startsWith("Switch to")) return { label: "theme", text };
@@ -104,6 +106,7 @@ async function main() {
 
   const required = [
     "brand",
+    "vehicle",
     "view-toggle",
     "theme",
     "region:Mainland",
@@ -114,6 +117,7 @@ async function main() {
     "filter:Free",
     "price:open",
     "filters:open",
+    "saved",
     "refresh",
     "card",
     "card:maps",
@@ -123,7 +127,7 @@ async function main() {
     if (!labels.includes(token)) failures.push(`focus walk missing ${token}`);
   });
 
-  const orderedPrefix = ["brand", "theme", "region:Mainland", "region:Canary Islands", "region:Balearic Islands", "search", "locate", "filter:Free", "price:open", "filters:open", "view-toggle", "refresh"];
+  const orderedPrefix = ["brand", "vehicle", "theme", "region:Mainland", "region:Canary Islands", "region:Balearic Islands", "search", "locate", "filter:Free", "price:open", "filters:open", "saved", "view-toggle", "refresh"];
   const prefixPositions = orderedPrefix.map(firstIndex);
   if (prefixPositions.some(pos => pos < 0) || prefixPositions.join(",") !== [...prefixPositions].sort((a, b) => a - b).join(",")) {
     failures.push(`top controls focus order drifted: ${labels.join(" > ")}`);

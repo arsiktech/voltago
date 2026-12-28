@@ -13,6 +13,26 @@ const row = (extra: Partial<Station>): Station => ({
 const free = { ...DEFAULT_FILTERS, maxPrice: 0 }
 
 describe('finder price evidence', () => {
+  it.each([
+    { pricing: [{ hours_unpublished: true }], hint: 'Hours not published' },
+    { pricing: [{ valid_from: '22:00', valid_until: '06:00' }], hint: 'Check price hours' },
+  ])('does not promote a schedule with no current evidence ($hint)', ({ pricing, hint }) => {
+    const offer = row({ pricing, price_min: 0.19, tariff_details: { text: '€0.19/kWh' } })
+    expect(mapPinPreview(offer)).toBeNull()
+    expect(passesFilters(offer, { ...DEFAULT_FILTERS, maxPrice: 0.2 }, '')).toBe(false)
+    expect(stationPrice(offer).value).toBe('Unknown')
+    expect(renderToStaticMarkup(<StationCard st={offer} />)).toContain(hint)
+  })
+
+  it('explains unpublished hours on the closed card while preserving the original terms in Details', () => {
+    const offer = row({ pricing: [{ hours_unpublished: true }], current_price_min: null,
+      price_window_status: { label: 'Free · hours not published', is_currently_within_standard: false } })
+    const card = renderToStaticMarkup(<StationCard st={offer} />)
+    expect(card).toContain('Hours not published')
+    expect(card).not.toContain('>Free<')
+    expect(renderToStaticMarkup(<StationConditions st={offer} />)).toContain('Free · hours not published')
+  })
+
   it('uses the active rate consistently and never spends a future free window', () => {
     const night = row({ is_free: true, current_price_min: 0.36,
       pricing: [{ price: 0, valid_from: '22:00', valid_until: '06:00' }],

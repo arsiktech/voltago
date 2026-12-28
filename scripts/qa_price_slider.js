@@ -209,6 +209,17 @@ async function runCase(browser, theme, width) {
   await page.waitForTimeout(100);
   assert(await allTrigger.evaluate(el => el === document.activeElement), "A queued close event cannot steal the next keyboard target");
   assert.equal(await allTrigger.getAttribute("aria-expanded"), "false");
+  await openPriceFilters(page);
+  await slider.press("ArrowLeft");
+  await dialog.getByRole("button", { name: "Fast", exact: true }).click();
+  await closeFilters(page);
+  await page.getByRole("button", { name: "Remove Fast filter" }).press("Enter");
+  assert(await allTrigger.evaluate(el => el === document.activeElement), "Removing a chip returns focus to All filters");
+  assert.equal(await priceTrigger.getAttribute("aria-label"), "Charging price: ≤ €1.00/kWh");
+  assert.equal(await dialog.isVisible(), false);
+  await page.getByRole("button", { name: "Clear all filters" }).click();
+  assert(await allTrigger.evaluate(el => el === document.activeElement), "Reset does not drop focus");
+  assert.equal(await priceTrigger.getAttribute("aria-label"), "Charging price");
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The price dialog cannot overflow mobile or desktop");
   results.push({ theme, width, caps: [0.18, 0.40, 0.65], requests, nativeKeyboard: true, noLimitAndClear: true, freeWithoutNumericTariff: true, unknownExcludedUnderCap: true, contradictoryFreeExcludedUnderCap: true, cachedRowsNotLive: true, separateQueryCache: true, bothOpenersReturnFocus: true });
   await context.close();

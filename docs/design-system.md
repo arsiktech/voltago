@@ -32,7 +32,7 @@ made. Use them for history and evidence, and this file for the current rules.
 2. **Green means go.** Green is a promise that a charger is available now. Buttons,
    selected filters, focus rings and decoration never use it.
 3. **Answer the driver's question first.** Order of attention: can I charge here now,
-   what does charging cost, what does parking cost, where is it. Free first, cheap next.
+   what does charging cost, what does parking cost, where is it. Nearby results prioritize live availability, then distance.
 4. **Fewest taps wins.** Every extra tap, dialog or screen has to earn its place. See
    section 9.
 5. **A calm instrument.** Neutral surfaces, opaque content, borders before shadows. No
@@ -147,7 +147,7 @@ in step with the tokens below.
   driver has chosen a place.
 - **Mobile sheet (web):** a List/Map button in the pinned results heading switches
   between split and list layouts. The initial sheet starts at 58dvh, capped to leave
-  300px for search and controls, so Spain fills more of the visible map. Choosing a city
+  352px for search and controls when height allows. Active filters and open help get extra room. Choosing a city
   raises the list. Dragging the grabber does the same, and a finger
   scroll down the results raises the sheet, as a native sheet would.
 - **iOS layout:** one full-screen map and one persistent native sheet, like Apple Maps.
@@ -336,7 +336,7 @@ upgrade station availability, evidence or route readiness.
 - Prices as `€0.35/kWh` via the helpers in `format.ts`; always label whether a figure
   is charging or parking.
 - Label card tariffs `Charging price`, not `Charging`. Unknown prices say `Unknown`.
-- Use short non-live copy, such as `Saved chargers · not live`. Keep stale and non-live
+- Use short non-live copy, such as `Charger directory · not live`. Keep stale and non-live
   boundaries explicit rather than repeating an explanation on every list.
 - English UI copy uses no em dashes.
 - Never claim availability, live status, or a price without evidence.

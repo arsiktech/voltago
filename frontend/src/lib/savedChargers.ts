@@ -14,6 +14,13 @@ export type SavedCharger = {
   city: string | null
 }
 
+/** Project the already filtered, ranked results. The stored list stays newest first. */
+export function savedResults<T extends { id: string }>(rows: readonly T[], saved: SavedCharger[], newestFirst: boolean): T[] {
+  const rank = new Map(saved.map((item, index) => [item.id, index]))
+  const matches = rows.filter(row => rank.has(row.id))
+  return newestFirst ? matches.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!) : matches
+}
+
 export function browserStorage(): Storage | null {
   try {
     return globalThis.localStorage
@@ -30,13 +37,12 @@ export function readSignedIn(storage: Storage): boolean {
   }
 }
 
-export function writeSignedIn(storage: Storage, signedIn: boolean): void {
+export function writeSignedIn(storage: Storage, signedIn: boolean): boolean {
   try {
     if (signedIn) storage.setItem(SESSION_KEY, '1')
     else storage.removeItem(SESSION_KEY)
-  } catch {
-    /* The in-memory choice still applies for this visit. */
-  }
+    return true
+  } catch { return false }
 }
 
 function cleanText(value: unknown, limit: number): string {
