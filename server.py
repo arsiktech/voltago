@@ -4079,8 +4079,8 @@ def attach_community_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 RETAINED_PRICE_FIELDS = (
     "price_min", "price_max", "price_native_min", "price_native_max", "price_native_unit", "current_price_min",
-    "price_label", "price", "tariff", "pricing", "price_window_status", "price_evidence", "charge_claim",
-    "claim_conflict", "free_condition", "insight",
+    "price_label", "price", "tariff", "tariff_details", "pricing", "price_window_status", "price_evidence", "charge_claim",
+    "charge_price_claims", "resolved_tariff", "claim_conflict", "free_condition", "insight",
 )
 
 
@@ -4558,6 +4558,8 @@ COMPACT_OVERVIEW_DROP_FIELDS = {
     "location_claim",
     "hardware_claim",
     "source_fetched_at",
+    "resolved_tariff",
+    "site_restrictions",
 }
 COMPACT_CONNECTOR_FIELDS = {"connector_id", "label", "type", "status", "power_kw", "count",
                             "evse_id", "external_evse_ids", "last_changed_at", "source_last_updated"}

@@ -114,6 +114,7 @@ def fetch_detail(url: str, cache: Path, engine, *, timeout: float = 12,
 
 
 def _set_price(record, price, summary, engine):
+    record.pop("resolved_tariff", None)
     record.update(price_min=price, is_free=price == 0,
                   is_cheap=price is not None and price <= .25,
                   price_claim_type=engine.price_claim_type_for(price), free_condition=summary)
@@ -192,6 +193,13 @@ def apply_detail(record: dict, detail: dict, artifact, engine) -> None:
                                + tariff.get("text", ""))[:1000]
     record["source_integration"]["note"] = (
         "Public map and identity-checked charger-page facts; directory evidence, not live availability.")
+    site_limits = engine.merge_site_restrictions([record])
+    if site_limits:
+        record["site_restrictions"] = site_limits
+    if record.get("price_min") is not None:
+        rt = engine.resolved_tariff(record)
+        if rt is not None:
+            record["resolved_tariff"] = rt
 
 
 def enrich_records(records: list[dict], engine, *, cache_dir: Path | None = None,
@@ -366,6 +374,22 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
         if _canarias(old):
             new["insight"] = record["sources"][0]["evidence"]
         new["source_count"] = len(new["sources"])
+        detail_fetch = record.get("raw", {}).get("detail_fetch") or {}
+        detail_stale = bool((detail_fetch.get("cache") or {}).get("stale")) if isinstance(detail_fetch, dict) else False
+        detail_limits = engine.canarias_detail_restrictions(detail, record.get("source_details"), stale=detail_stale)
+        site_limits = engine.merge_site_restrictions([old, record, new, {"site_restrictions": detail_limits}])
+        if site_limits:
+            new["site_restrictions"] = site_limits
+        else:
+            new.pop("site_restrictions", None)
+        if new.get("price_min") is None:
+            new.pop("resolved_tariff", None)
+        elif new.get("resolved_tariff"):
+            rt = engine.resolved_tariff(new)
+            if rt is not None:
+                new["resolved_tariff"] = rt
+            else:
+                new.pop("resolved_tariff", None)
         candidate["records"][index] = new
         report["changed"] += 1
     candidate["generated_at"] = engine.now_iso()

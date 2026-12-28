@@ -41,6 +41,13 @@ try:
     from .station_identity import identity_keys
     from .price_evidence import enrich_price_evidence, price_evidence_counts
     from .source_attribution import stamp_row
+    from .tariff_eligibility import (
+        canarias_detail_restrictions,
+        extract_site_restrictions,
+        merge_site_restrictions,
+        ocpi_energy_components,
+        resolved_tariff,
+    )
 except ImportError:  # Direct `python3 scripts/ingest_sources.py` execution.
     from source_policy import (
         load_source_policy_exclusions,
@@ -53,6 +60,13 @@ except ImportError:  # Direct `python3 scripts/ingest_sources.py` execution.
     from station_identity import identity_keys
     from price_evidence import enrich_price_evidence, price_evidence_counts
     from source_attribution import stamp_row
+    from tariff_eligibility import (
+        canarias_detail_restrictions,
+        extract_site_restrictions,
+        merge_site_restrictions,
+        ocpi_energy_components,
+        resolved_tariff,
+    )
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -594,6 +608,7 @@ def count_int(x: Any, default: int = 1) -> int:
 
 
 def price_from_text(text: str) -> Optional[float]:
+    """Legacy discovery hint only. Use tariff_eligibility.reference_prices for public rates."""
     low = text.lower().replace(" ", "")
     # "Free" must be a standalone price token, not a multi-word English phrase like
     # "Free publicly accessible" (which means access is open, not that charging is free).
@@ -1405,6 +1420,9 @@ def add_record(records: List[Dict[str, Any]], *, source: str, source_url: str, n
     rec["location_claim"] = location_claim_for(rec)
     rec["hardware_claim"] = hardware_claim_for(rec)
     rec["access_claim"] = access_claim_for(rec)
+    site_limits = extract_site_restrictions(rec)
+    if site_limits:
+        rec["site_restrictions"] = site_limits
     records.append(rec)
 
 
@@ -1448,7 +1466,43 @@ def source_valencia_municipal(records: List[Dict[str, Any]]) -> None:
         price = min(item["prices"]) if item["prices"] else None
         obs = "; ".join(sorted(item["obs"]))
         status = "VERIFY" if "No disponible" in obs else "OPEN"
-        add_record(records, source="València OpenData", source_url=url, name=f"Municipal charger — {item['addr'].splitlines()[0]}", address=item["addr"], city="València", lat=lat, lon=lon, price_min=price, free_condition="Official city low-cost charger" if price is not None else "Official city charger", connector_labels=["Type 2"], max_power_kw=max(item["powers"]) if item["powers"] else None, status=status, reliability="official-cheap", evidence=f"València OpenData layer: {item['count']} socket(s), price {price} €/kWh-equivalent, notes: {obs}", parking_kind="street_or_municipal", parking_note="Municipal street/public charger; check regulated parking signs and charger app before leaving the car.", raw={"items": item["raw"][:3]}, source_artifact=fetch_artifact_or_none(source_fetch))
+        before = len(records)
+        add_record(
+            records,
+            source="València OpenData",
+            source_url=url,
+            name=f"Municipal charger — {item['addr'].splitlines()[0]}",
+            address=item["addr"],
+            city="València",
+            lat=lat,
+            lon=lon,
+            price_min=price,
+            free_condition=obs or "Official city charger",
+            connector_labels=["Type 2"],
+            max_power_kw=max(item["powers"]) if item["powers"] else None,
+            status=status,
+            reliability="official-cheap",
+            evidence=f"València OpenData layer: {item['count']} socket(s), notes: {obs}",
+            parking_kind="street_or_municipal",
+            parking_note="Municipal street/public charger; check regulated parking signs and charger app before leaving the car.",
+            raw={"items": item["raw"][:3]},
+            source_artifact=fetch_artifact_or_none(source_fetch),
+        )
+        if len(records) > before:
+            # Evaluate ALL sockets before the stored raw sample is capped at three.
+            row = records[-1]
+            full_row = {**row, "raw": {"items": item["raw"]}}
+            site_limits = merge_site_restrictions([row, full_row])
+            if site_limits:
+                row["site_restrictions"] = site_limits
+            if price is not None:
+                quotes = sorted({a["precio__iv"] for a in item["raw"] if a.get("precio__iv")})
+                summary = " · ".join([*quotes, *sorted(item["obs"])])
+                if summary:
+                    row["charge_claim"]["summary"] = summary
+                rt = resolved_tariff({**row, "raw": {"items": item["raw"]}})
+                if rt is not None:
+                    row["resolved_tariff"] = rt
 
 
 def nominatim_geocode(query: str) -> Tuple[Optional[float], Optional[float]]:
@@ -2164,6 +2218,14 @@ def source_osm(records: List[Dict[str, Any]]) -> None:
             }
             row["source_fetched_at"] = oldest_contributing_source_timestamp([row]) or row.get("source_fetched_at")
             row["primary_source"] = primary_source_for(row)
+        if len(records) > before_add:
+            site_limits = merge_site_restrictions([records[-1]])
+            if site_limits:
+                records[-1]["site_restrictions"] = site_limits
+            if records[-1]["price_min"] is not None:
+                rt = resolved_tariff(records[-1])
+                if rt is not None:
+                    records[-1]["resolved_tariff"] = rt
     if failures:
         # Records from the tiles that DID answer are already in `records`; build_payload catches
         # this and files it in the payload's `errors` list. That is deliberate: a partially
@@ -2283,6 +2345,13 @@ def source_openchargemap(records: List[Dict[str, Any]]) -> None:
             source_last_updated = raw_last_seen(records[-1].get("raw") or {})
             if source_last_updated:
                 records[-1]["sources"][0]["source_last_updated"] = source_last_updated
+            site_limits = merge_site_restrictions([records[-1]])
+            if site_limits:
+                records[-1]["site_restrictions"] = site_limits
+            if records[-1]["price_min"] is not None:
+                rt = resolved_tariff(records[-1])
+                if rt is not None:
+                    records[-1]["resolved_tariff"] = rt
             count += 1
 
 
@@ -2579,6 +2648,9 @@ def parse_barcelona_endolla(
         row["hardware_claim"] = hardware_claim_for(row)
         row["access_claim"] = access_claim_for(row)
         row["source_fetched_at"] = oldest_contributing_source_timestamp([row]) or row.get("source_fetched_at")
+        site_limits = merge_site_restrictions([row])
+        if site_limits:
+            row["site_restrictions"] = site_limits
     return out
 
 
@@ -2931,6 +3003,9 @@ def parse_moraleja_green(
     row["hardware_claim"] = hardware_claim_for(row)
     row["access_claim"] = access_claim_for(row)
     row["source_fetched_at"] = oldest_contributing_source_timestamp([row]) or row.get("source_fetched_at")
+    site_limits = merge_site_restrictions([row])
+    if site_limits:
+        row["site_restrictions"] = site_limits
 
 
 def source_moraleja_green(records: List[Dict[str, Any]]) -> None:
@@ -3764,17 +3839,27 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
         tariff = item.get("tariff_details") or {}
         if proof.get("stale"):
             tariff = {}
+        detail_limits = canarias_detail_restrictions(detail, item.get("source_details"), stale=bool(proof.get("stale")))
+        if not proof.get("stale"):
+            carried_tariff_limits = carried.get("tariff_restrictions")
+            if isinstance(carried_tariff_limits, dict) and carried_tariff_limits and "station_conditions" not in detail_limits:
+                detail_limits["station_conditions"] = dict(carried_tariff_limits)
+            if detail_limits.get("station_conditions"):
+                proof["tariff_restrictions"] = detail_limits["station_conditions"]
         # A metadata-only row cannot hide a known hourly/session condition.
         # Keep the input reliability order when no such condition exists.
         conditional = item.get("price_min") is None and tariff_has_conditions_or_cost(tariff)
-        candidates.append((conditional, item, tariff, proof))
+        candidates.append((conditional, item, tariff, proof, detail_limits))
     if not candidates:
         return
-    _, item, tariff, proof = max(candidates, key=lambda candidate: candidate[0])
+    _, item, tariff, proof, detail_limits = max(candidates, key=lambda candidate: candidate[0])
     base["source_details"] = {**item["source_details"], "notes": list(item["source_details"].get("notes") or [])}
     base["source_details_evidence"] = proof
+    if detail_limits:
+        base["site_restrictions"] = merge_site_restrictions([base, {"site_restrictions": detail_limits}])
     if base.get("price_min") == 0 and item.get("price_min") is None and tariff_has_conditions_or_cost(tariff):
         base["price_min"] = None
+        base.pop("resolved_tariff", None)
         base["charge_claim"] = item.get("charge_claim")
         base["free_condition"] = item.get("free_condition")
         for key in ("pricing", "price_current", "price_max", "price_label"):
@@ -3912,6 +3997,19 @@ def dedupe(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         base["location_claim"] = preserved_location_claim(items, base)
         base["hardware_claim"] = hardware_claim_for(base)
         base["access_claim"] = access_claim_for(base)
+        site_limits = merge_site_restrictions([*items, base])
+        if site_limits:
+            base["site_restrictions"] = site_limits
+        else:
+            base.pop("site_restrictions", None)
+        if base.get("price_min") is None:
+            base.pop("resolved_tariff", None)
+        elif base.get("resolved_tariff"):
+            rt = resolved_tariff(base)
+            if rt is not None:
+                base["resolved_tariff"] = rt
+            else:
+                base.pop("resolved_tariff", None)
         base["confidence"] = min(99, rank.get(base.get("reliability"), 50) + min(15, len(sources) * 3) - (15 if has_restricted_free else 0))
         merged_fetched_at = oldest_contributing_source_timestamp(items)
         if merged_fetched_at is not None:
@@ -4155,6 +4253,14 @@ def charge_price_candidates(items: Iterable[Dict[str, Any]]) -> List[Dict[str, A
                 "charge_claim": dict(claim) if claim else None,
                 "free_condition": candidate.get("free_condition") or "",
             }
+            # Older compact candidates omitted the evidence retained on the
+            # station. Only its selected claim can use that evidence.
+            selected = item.get("charge_claim") or {}
+            owner = item if (selected.get("source") == source and item.get("price_min") == price
+                             and str(selected.get("url") or "").rstrip("/") == key[0]) else candidate
+            rt = resolved_tariff(owner)
+            if rt is not None:
+                tariff["resolved_tariff"] = rt
             if candidate.get("pricing"):
                 tariff["pricing"] = list(candidate["pricing"])
             if candidate.get("tariff_details"):
@@ -4195,6 +4301,10 @@ def merge_charge_price(items: List[Dict[str, Any]], base: Dict[str, Any], *, pre
                        and it["source_url"].rstrip("/") == primary_url), eligible[0])
     base["price_min"] = chosen["price_min"]
     base["charge_claim"] = chosen["charge_claim"]
+    if chosen.get("resolved_tariff") is not None:
+        base["resolved_tariff"] = chosen["resolved_tariff"]
+    else:
+        base.pop("resolved_tariff", None)
     base["free_condition"] = chosen["free_condition"]
     if chosen.get("pricing"):
         base["pricing"] = list(chosen["pricing"])
@@ -4443,6 +4553,19 @@ def merge_cross_source_duplicates(records: List[Dict[str, Any]], *, radius_km: f
         base["location_claim"] = preserved_location_claim(items, base)
         base["hardware_claim"] = hardware_claim_for(base)
         base["access_claim"] = access_claim_for(base)
+        site_limits = merge_site_restrictions([*items, base])
+        if site_limits:
+            base["site_restrictions"] = site_limits
+        else:
+            base.pop("site_restrictions", None)
+        if base.get("price_min") is None:
+            base.pop("resolved_tariff", None)
+        elif base.get("resolved_tariff"):
+            rt = resolved_tariff(base)
+            if rt is not None:
+                base["resolved_tariff"] = rt
+            else:
+                base.pop("resolved_tariff", None)
         base["confidence"] = min(99, RELIABILITY_RANK.get(base.get("reliability"), 50) + min(15, len(srcs) * 3))
         merged_fetched_at = oldest_contributing_source_timestamp(items)
         if merged_fetched_at is not None:
@@ -5561,25 +5684,9 @@ MAPAREVE_PUBLIC_SOURCE = "MapaREVE public OCPI snapshot"
 
 
 def mapareve_energy_prices(connector: Dict[str, Any]) -> List[float]:
-    prices: List[float] = []
-    if not isinstance(connector, dict):
-        return prices
-    for tariff in connector.get("tariffs") or []:
-        if not isinstance(tariff, dict):
-            continue
-        elements = (tariff.get("tariff") or {}).get("elements")
-        if isinstance(elements, dict):
-            elements = [elements]
-        for element in elements or []:
-            if not isinstance(element, dict):
-                continue
-            for component in element.get("price_components") or []:
-                if not isinstance(component, dict) or str(component.get("type") or "").upper() != "ENERGY":
-                    continue
-                value = fnum(component.get("price"))
-                if value is not None:
-                    prices.append(value)
-    return prices
+    """Validated EUR energy amounts, including restricted rates."""
+    return [rate["eur_per_kwh"] for _, rate in ocpi_energy_components(connector, None, None)
+            if rate["eur_per_kwh"] is not None]
 
 
 def mapareve_display_name(row: Dict[str, Any]) -> str:
@@ -5638,6 +5745,7 @@ def parse_mapareve_public_pages(
             continue
         evses = [evse for evse in (row.get("evses") or []) if isinstance(evse, dict)]
         prices: List[float] = []
+        rates: List[Dict[str, Any]] = []
         connectors: List[Dict[str, Any]] = []
         power_values: List[float] = []
         status_counts: Dict[str, int] = defaultdict(int)
@@ -5650,15 +5758,19 @@ def parse_mapareve_public_pages(
             for connector in evse.get("connectors") or []:
                 if not isinstance(connector, dict):
                     continue
-                energy_prices = mapareve_energy_prices(connector)
+                standard = str(connector.get("standard") or "").strip()
+                label = connector_label_from_token(standard) or standard or "Unknown connector"
+                energy_prices = []
+                for value, rate in ocpi_energy_components(connector, label, evse.get("evse_id")):
+                    energy_prices.append(value)  # Keep the existing discovery projection.
+                    rates.append(rate)
                 prices.extend(energy_prices)
                 power_watts = fnum(connector.get("max_electric_power")) or 0.0
                 power_kw = round(power_watts / 1000, 1) if power_watts > 1000 else (power_watts or None)
                 if power_kw:
                     power_values.append(power_kw)
-                standard = str(connector.get("standard") or "").strip()
                 connectors.append(connector_ref(
-                    connector_label_from_token(standard) or standard or "Unknown connector",
+                    label,
                     count=1,
                     power_kw=power_kw,
                     status=status,
@@ -5724,13 +5836,23 @@ def parse_mapareve_public_pages(
                 "connector_count": len(connectors),
                 "source": "mapareve-public-web-api",
                 "updated_at": last_updated or None,
+                **({"publish": row["publish"]} if "publish" in row else {}),
+                **({"parking_restrictions": list(row["parking_restrictions"])} if isinstance(row.get("parking_restrictions"), list) and row.get("parking_restrictions") else {}),
             },
             connectors=connectors,
             port_count=len(connectors) or None,
             source_artifact=source_artifact,
         )
-        if last_updated and len(parsed) > before_add:
-            parsed[-1]["sources"][0]["source_last_updated"] = last_updated
+        if len(parsed) > before_add:
+            if last_updated:
+                parsed[-1]["sources"][0]["source_last_updated"] = last_updated
+            site_limits = merge_site_restrictions([parsed[-1]])
+            if site_limits:
+                parsed[-1]["site_restrictions"] = site_limits
+            if rates:
+                rt = resolved_tariff(parsed[-1], rates=rates)
+                if rt is not None:
+                    parsed[-1]["resolved_tariff"] = rt
     if not parsed and rows:
         print(f"mapareve_public: 0 rows from {len(rows)} scanned rows (skipped: {dict(skipped)})")
     return parsed
