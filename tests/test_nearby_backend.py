@@ -147,6 +147,27 @@ class NearbyBackendTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in payload["leads"]], ["near-lead"])
         self.assertNotIn("near-lead", {row["id"] for row in payload["stations"]})
 
+    def test_unlocated_response_orders_both_lists_by_score_not_price(self) -> None:
+        def pair(prefix, lat):
+            low = live_row(prefix + "-free", lat=lat, lon=-0.37)
+            high = live_row(prefix + "-paid", lat=lat + 0.01, lon=-0.37)
+            high.update(price_min=0.10, is_free=False, score=120)
+            return [low, high]
+
+        upstream = {"stations": pair("live", 39.44), "raw_count": 2, "fetched_at": server.now_iso()}
+        leads = [{**row, "lead": True, "decision": {"level": "verify"}} for row in pair("lead", 39.49)]
+        with (
+            patch("server.fetch_mapareve", return_value=upstream),
+            patch("server.fetch_gaia_live", return_value=empty_live_payload()),
+            patch("server.load_all_leads", return_value=leads),
+        ):
+            status, payload = server.live_response({
+                "bbox": ["39.38,-0.44,39.55,-0.30"], "include_leads": ["true"], "force": ["true"],
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual([s["id"] for s in payload["stations"]], ["live-paid", "live-free"])
+        self.assertEqual([s["id"] for s in payload["leads"]], ["lead-paid", "lead-free"])
+
     def test_neighboring_bboxes_share_only_a_full_envelope_fetch(self) -> None:
         first_bbox = {
             "latitude_sw": 39.38,

@@ -8,6 +8,7 @@ import {
   MapPin,
   Navigation,
   Plug,
+  SquareParking,
   Zap,
 } from 'lucide-react'
 import type { Station } from '../types'
@@ -18,6 +19,7 @@ import {
   distanceText,
   durationText,
   googleMapsLink,
+  isParkingRisk,
   isRouteReady,
   mapsUrl,
   powerText,
@@ -41,7 +43,7 @@ import {
 } from '../lib/motion'
 import { DecisionPill } from './DecisionPill'
 import { ConnectorChips } from './ConnectorChips'
-import { cardCautions, stationPrice } from '../lib/stationPresentation'
+import { cardCautions, parkingText, stationPrice } from '../lib/stationPresentation'
 const StationDetails = lazy(() => import('./StationDetails'))
 
 /** Keep the card and its source/Maps actions usable if the optional chunk fails. */
@@ -320,14 +322,20 @@ function StationCardBase({
             <span data-card-caution role="note" className={`badge badge-${caution.tone}`}
               aria-label={`${cautions.map(item => item.label).join('; ')}. Open Details for all cautions.`}
               title={cautions.map(item => `${item.label}: ${item.detail}`).join('; ')}>
-              {caution.label}{cautions.length > 1 ? ` · +${cautions.length - 1} cautions` : ''}
+              {caution.label}{cautions.length > 1 ? ` · +${cautions.length - 1} ${cautions.length === 2 ? 'caution' : 'cautions'}` : ''}
             </span>
           )}
         </div>
 
+        <div className="mt-2 flex items-start gap-1.5 text-xs leading-relaxed [overflow-wrap:anywhere]"
+          style={{ color: isParkingRisk(st) ? 'var(--check)' : 'var(--muted)' }}>
+          <SquareParking size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span><span className="sr-only">Parking: </span>{parkingText(st)}</span>
+        </div>
+
         {/* Real-time availability + sockets + speed */}
         <AvailabilityRow st={st} />
-        <p data-source-tier={TIER_META[sourceTier(st)].label} className="mt-1 text-xs text-muted">{[tierLabel, stationAgeText(st)].filter(Boolean).join(' · ')}</p>
+        <p data-source-tier={tierLabel} className="mt-1 text-xs text-muted">{[tierLabel, stationAgeText(st)].filter(Boolean).join(' · ')}</p>
 
         {/* Route facts */}
         <motion.div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1" initial="hidden" animate="show">
@@ -355,7 +363,7 @@ function StationCardBase({
 
       {/* Actions. aria-labels carry the station name so a screen-reader links list is not
           just "Open in Maps" x N (found by qa_screen_reader_contract). */}
-      <motion.div className="relative z-10 mt-3 flex flex-wrap items-stretch gap-2" layout="position" transition={softSpring}>
+      <motion.div className="relative z-10 mt-3 grid grid-cols-2 gap-2 [overflow-wrap:anywhere]" layout="position" transition={softSpring}>
         {routeReady ? (
           <>
             {mapsAction}
@@ -373,7 +381,7 @@ function StationCardBase({
             data-save-charger={st.id}
             aria-pressed={signedIn ? saved : undefined}
             aria-label={signedIn ? `${saved ? 'Saved' : 'Save'} ${stationTitle(st)}` : `Sign in for ${stationTitle(st)}`}
-            onClick={() => onSave(st)}
+            onClick={event => { if (event.detail <= 1) onSave(st) }}
             className={`${secondaryActionClass} aria-pressed:border-brand aria-pressed:bg-brand aria-pressed:text-brand-contrast`}
           >
             {signedIn ? (saved ? 'Saved' : 'Save') : 'Sign in'}

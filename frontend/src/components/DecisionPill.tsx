@@ -1,7 +1,7 @@
 import { motion, useReducedMotion } from 'framer-motion'
 import { Ban, Check, Clock, MapPin, ShieldAlert } from 'lucide-react'
 import type { DecisionLevel, Station } from '../types'
-import { DECISION_META, decisionLevel } from '../lib/format'
+import { DECISION_META, displayDecisionLevel } from '../lib/format'
 import { popIn, quickEase } from '../lib/motion'
 
 const ICONS: Record<DecisionLevel, typeof Check> = {
@@ -14,14 +14,15 @@ const ICONS: Record<DecisionLevel, typeof Check> = {
 
 export function DecisionPill({ st }: { st: Station }) {
   const reduceMotion = useReducedMotion()
-  const level = decisionLevel(st)
+  const level = displayDecisionLevel(st)
   const meta = DECISION_META[level]
-  const label = st.decision?.label || meta.label
+  const decision = st.decision?.level === level ? st.decision : null
+  const label = decision?.label || meta.label
   const Icon = ICONS[level]
   return (
     <motion.span
       className={`pill ${meta.cls}`}
-      title={st.decision?.reason || ''}
+      title={decision?.reason || ''}
       variants={popIn(Boolean(reduceMotion), 0.96)}
       initial="hidden"
       animate="show"
