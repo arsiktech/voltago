@@ -27,6 +27,7 @@ import {
   readSaved,
   readSignedIn,
   savedAbsenceText,
+  savedResults,
   savedStorageChanged,
   writeSaved,
   writeSignedIn,
@@ -376,6 +377,7 @@ export default function App() {
   const [search, setSearch] = useState('')
   const searchRef = useRef<HTMLInputElement>(null)
   const [showSaved, setShowSaved] = useState(false)
+  const [newestFirst, setNewestFirst] = useState(true)
   const [finderCovered, setFinderCovered] = useState(false)
   const [signedIn, setSignedIn] = useState(() => {
     const storage = browserStorage()
@@ -423,7 +425,7 @@ export default function App() {
     // A previous scroll position can hide the first result of a much shorter list.
     const scroller = listRef.current
     if (scroller) scroller.scrollTop = 0
-  }, [filters, committedBbox, showSaved])
+  }, [filters, committedBbox, showSaved, newestFirst])
 
   // Keep the one privacy-safe offline catalogue observed independently of GPS
   // and viewport queries. Those queries are deliberately never persisted by SW.
@@ -583,15 +585,16 @@ export default function App() {
       : listRows,
     [listRows, selectedRow],
   )
-  const stationsById = useMemo(() => new Map(allRows.map((station) => [station.id, station])), [allRows])
   const savedInResults = useMemo(
-    () => saved.flatMap((item) => {
-      const station = stationsById.get(item.id)
-      return station && passesFilters(station, filters, '') ? [station] : []
-    }),
-    [saved, stationsById, filters],
+    () => showSaved && signedIn ? savedResults(filteredRows, saved, newestFirst) : [],
+    [showSaved, signedIn, filteredRows, saved, newestFirst],
   )
-  const savedMissing = showSaved && signedIn ? saved.filter((item) => !stationsById.has(item.id)) : []
+  const savedMissing = useMemo(() => {
+    if (!showSaved || !signedIn) return []
+    const ids = new Set(allRows.map(station => station.id))
+    return saved.filter(item => !ids.has(item.id))
+  }, [showSaved, signedIn, allRows, saved])
+  const visibleSavedCount = savedInResults.length + savedMissing.length
   const savedListing = useQuery(chargerListingQueryOptions(savedMissing.map((item) => item.id)))
   // Clear before committing the panel/map; retaining an invalid ID would revive
   // an old selection if a filter or later response makes that station reappear.
@@ -600,7 +603,7 @@ export default function App() {
   }
   const coverage = effectiveData?.meta?.coverage
   // Announce the same scope as the visible count, including filters and Saved.
-  const visibleRows = showSaved ? (signedIn ? savedInResults : []) : panelRows
+  const visibleRows = showSaved ? savedInResults : panelRows
   const liveReady = visibleRows.filter(isRouteReady).length
   const leadCount = visibleRows.filter(row => row.lead).length
 
@@ -715,11 +718,11 @@ export default function App() {
               actionLabel: 'Open closest in Maps',
               actionHref: mapsUrl(firstRouteReady),
             }
-          : listRows.length > 0 && !query.isFetching && coverage?.mode !== 'degraded' && !effectiveData?.cache?.stale
+          : visibleRows.length > 0 && !query.isFetching && coverage?.mode !== 'degraded' && !effectiveData?.cache?.stale
             ? {
                 icon: 'verify',
                 tone: 'warn',
-                title: 'No confirmed live bay nearby',
+                title: showSaved ? 'No confirmed live bay in Saved' : 'No confirmed live bay nearby',
                 message: 'Check the provider before driving.',
               }
             : null
@@ -1113,7 +1116,8 @@ export default function App() {
               <h1 ref={countRef} tabIndex={-1} aria-live="polite" aria-atomic="true" className="mt-0.5 text-lg font-semibold">
                 {showSaved && !signedIn ? 'Saved' : (
                   <>
-                    <CountSwap value={showSaved ? savedInResults.length + savedMissing.length : panelRows.length} className="tabular-nums" />{' '}
+                    <CountSwap value={showSaved ? visibleSavedCount : panelRows.length} className="tabular-nums" />{' '}
+                    {showSaved && visibleSavedCount < saved.length && `of ${saved.length} `}
                     {showSaved ? 'saved' : overview ? scopeLabel : 'nearby'}
                   </>
                 )}
@@ -1136,6 +1140,19 @@ export default function App() {
           </div>
 
           <div ref={statusRef} className="discovery-status space-y-2">
+            {showSaved && savedInResults.length > 1 && (
+              <label className="flex items-center justify-between gap-2 text-xs font-medium text-fg-soft">
+                Sort saved chargers
+                <select
+                  className="min-h-11 rounded-xl border border-border-strong bg-surface px-2 font-semibold"
+                  value={newestFirst ? 'recent' : 'finder'}
+                  onChange={event => setNewestFirst(event.target.value === 'recent')}
+                >
+                  <option value="recent">Recently saved</option>
+                  <option value="finder">Finder order</option>
+                </select>
+              </label>
+            )}
             {saveWarning && (
               <p role="status" className="text-xs font-semibold text-check">
                 Browser storage is unavailable. Changes to Saved may be lost on reload.

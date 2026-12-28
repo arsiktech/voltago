@@ -14,6 +14,13 @@ export type SavedCharger = {
   city: string | null
 }
 
+/** Project the already filtered, ranked results. The stored list stays newest first. */
+export function savedResults<T extends { id: string }>(rows: readonly T[], saved: SavedCharger[], newestFirst: boolean): T[] {
+  const rank = new Map(saved.map((item, index) => [item.id, index]))
+  const matches = rows.filter(row => rank.has(row.id))
+  return newestFirst ? matches.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!) : matches
+}
+
 export function browserStorage(): Storage | null {
   try {
     return globalThis.localStorage
