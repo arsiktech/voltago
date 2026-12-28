@@ -51,4 +51,21 @@ describe('SourceProvenance source-rights disclosure', () => {
     expect(markup).toContain('Source updated: 2026-07-14T10:00:00Z')
     expect(markup).not.toContain('Source update:')
   })
+
+  it('suppresses stale tariff and free-tier claims while preserving access conditions and source links', () => {
+    const url = 'https://example.org/charger/stale-1'
+    const markup = renderToStaticMarkup(<SourceProvenance st={{
+      id: 'stale-1', name: 'Stale', lat: 39.47, lon: -0.37, cache_stale: true, price_stale: true,
+      tariff_details: { hour_eur: 2, minimum_eur: 2, text: 'First hour free, then €2/hour', conditions: ['First hour free', 'Customers only'], source_url: url },
+      charge_claim: { source: 'Example Portal', url, summary: 'Free charging for the first two hours.' },
+      sources: [{ name: 'Example Portal', url }],
+    }} />)
+    expect(markup).not.toContain('First hour free')
+    expect(markup).not.toContain('Free charging for the first two hours.')
+    expect(markup).not.toContain('Minimum charge €2.00')
+    expect(markup).toContain('Cached charging tariff hidden while data is stale.')
+    expect(markup).toContain('Cached charging price claim hidden while data is stale.')
+    expect(markup).toContain('Customers only')
+    expect(markup).toContain(`href="${url}"`)
+  })
 })

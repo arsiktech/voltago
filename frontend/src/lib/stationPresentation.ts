@@ -63,6 +63,7 @@ export function mapPinPreview(st: Station): { price: string; detail: string } | 
 
 /** Source contact and booking instructions are not a published tariff. */
 function publishedTariffText(st: Station): string | null {
+  if (st.price_stale) return null
   const text = st.tariff_details?.text?.trim()
   if (!text) return null
   const freeStatement = /^(?:(?:tariff|tarifa|charging|charge|energy|rate)\s*[:-]?\s*)?(?:free|gratis|gratuit[oa]s?)\b|^first\s+(?:hour|\d+\s*(?:minutes?|hours?))\s+free\b/i.test(text)
@@ -72,6 +73,13 @@ function publishedTariffText(st: Station): string | null {
 
 /** A popup can explain a published tariff without granting it verified map-pin authority. */
 export function stationPrice(st: Station): { label: string; value: string; notes: string[] } {
+  if (st.price_stale) {
+    return {
+      label: 'Charging price',
+      value: 'Unknown',
+      notes: tariffNotes(st),
+    }
+  }
   const price = priceText(st)
   const value = price === '—'
     ? (tariffWindow(st)?.currentlyCheap === false ? null : publishedTariffText(st)) || 'Unknown'

@@ -35,7 +35,8 @@ const leads = [0, 1, 2].map((index) => ({
   primary_source: { name: "QA public source", kind: "directory", url: `https://example.org/charger/${index}`, action: "Verify at source" },
   source_url: `https://example.org/charger/${index}`,
   sources: [{ name: "QA public source", kind: "directory", url: `https://example.org/charger/${index}` }],
-  charge_claim: { type: index === 0 ? "free" : "cheap", source: "QA public source", url: `https://example.org/charger/${index}`, summary: "Source-reported charging tariff; not live availability." },
+  charge_claim: { type: index === 0 ? "free" : "cheap", source: "QA public source", url: `https://example.org/charger/${index}`, summary: index === 0 ? "Free charging for the first two hours." : "Source-reported charging tariff; not live availability." },
+  tariff_details: index === 0 ? { text: "First hour free", minimum_eur: 2, conditions: ["First hour free", "Customers only"] } : undefined,
   parking_claim: { kind: "unknown", source: "QA public source", url: `https://example.org/charger/${index}`, summary: "Parking cost is unknown." },
 }));
 
@@ -505,6 +506,49 @@ async function regionalOverviewCoverage(browser) {
   await context.close();
 }
 
+async function staleFallbackMasking(browser, mapChunk) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce", serviceWorkers: "block" });
+  const page = await context.newPage();
+  record(page, "supported");
+  await page.addInitScript(() => localStorage.setItem("volta-theme", "light"));
+  let releaseData, staleMode = false;
+  const ready = new Promise((resolve) => { releaseData = resolve; });
+  await fixtureRoutes(page, ready);
+  await page.route("**/api/chargers**", async (route) => {
+    await ready;
+    await route.fulfill({ json: { ...payload, cache: staleMode ? { stale: true, live_failed: true } : { stale: false } } });
+  });
+  await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded", timeout: TIMEOUT });
+  await captureMap(page, mapChunk);
+  releaseData();
+  await page.locator('[data-station="map-qa-0"]').waitFor({ timeout: TIMEOUT });
+  await waitForClusters(page, "light");
+  await page.evaluate(() => window.__qaMap.jumpTo({ center: [-3.7038, 40.4168], zoom: 14.5 }));
+  await page.waitForFunction(() => window.__qaMap.isStyleLoaded()
+    && window.__qaMap.queryRenderedFeatures({ layers: ["station-price"] }).length > 0, null, { timeout: TIMEOUT });
+
+  staleMode = true;
+  await page.getByRole("button", { name: "Refresh known charger leads", exact: true }).click();
+  await page.waitForFunction(() => window.__qaMap.queryRenderedFeatures({ layers: ["station-price"] }).length === 0
+    && window.__qaMap.queryRenderedFeatures({ layers: ["station-dot"] }).length > 0, null, { timeout: TIMEOUT });
+  const dot = await page.evaluate(() => {
+    const map = window.__qaMap, f = map.queryRenderedFeatures({ layers: ["station-dot"] }).find((x) => x.properties.id === "map-qa-0");
+    const pt = map.project(f.geometry.coordinates), r = map.getCanvas().getBoundingClientRect();
+    return { x: r.left + pt.x, y: r.top + pt.y };
+  });
+  await page.mouse.click(dot.x, dot.y);
+  await page.locator(".volta-popup").waitFor({ timeout: TIMEOUT });
+  const popupText = await page.locator(".volta-popup").textContent();
+  assert(popupText.includes("Cached · not live") && popupText.includes("Unknown") && popupText.includes("Customers only"), "Stale fallback popup missing stale/access copy");
+  assert(!popupText.includes("First hour free") && !popupText.includes("Minimum charge"), "Stale fallback popup leaked tariff terms");
+
+  staleMode = false;
+  await page.getByRole("button", { name: "Refresh known charger leads", exact: true }).click();
+  await page.waitForFunction(() => window.__qaMap.queryRenderedFeatures({ layers: ["station-price"] }).length > 0, null, { timeout: TIMEOUT });
+  checks.push({ name: "stale fallback hides map price pills and tariff claims until fresh recovery", ok: true });
+  await context.close();
+}
+
 async function main() {
   const browser = await chromium.launch({ headless: true, ...(chromePath ? { executablePath: chromePath } : {}) });
   let mapVersion;
@@ -522,6 +566,7 @@ async function main() {
     await pendingThemeRecovery(browser, `/${mapChunk}`);
     await unsupportedMap(browser);
     await regionalOverviewCoverage(browser);
+    await staleFallbackMasking(browser, `/${mapChunk}`);
     // Chromium reports synchronous GPU readback as this exact native performance
     // diagnostic on some CI renderers. Keep it in the receipt; app/style warnings,
     // other GPU diagnostics and every rendering assertion remain fatal.

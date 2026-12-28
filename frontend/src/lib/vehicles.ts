@@ -176,7 +176,7 @@ export function chargingEstimate(vehicle: Vehicle, target: number, station: Stat
   }) || []
   const tariff = priceRows?.length ? (prices.length ? Math.min(...prices) : null)
     : windows ? windows.current_price_min : station.current_price_min ?? station.price_min
-  const validTariff = !station.cache_stale && station.verification?.price_verified === true
+  const validTariff = !station.cache_stale && !station.price_stale && station.verification?.price_verified === true
     && (!windows || windows.is_currently_within_standard === true)
     && (!station.price_currency || station.price_currency.toUpperCase() === 'EUR')
     && (!station.price_native_unit || station.price_native_unit.toLowerCase() === 'kwh')

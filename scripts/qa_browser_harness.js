@@ -4,8 +4,34 @@
 // optional product weather; an app/API failure is not. A line is waived only when that same
 // line proves both the OpenFreeMap origin and MapLibre provenance. Batch-level correlation is not
 // sufficient evidence: a simultaneous URL-less fetch failure could belong to app/API work.
-const BASEMAP_RX = /https:\/\/tiles\.openfreemap\.org\//i;
+const BASEMAP_HOST = "tiles.openfreemap.org";
 const MAPLIBRE_BUNDLE_RX = /\/assets\/maplibre-[^\s'"\])]+\.js/i;
+
+function hasExpectedBasemapOrigin(text) {
+  const withoutBundle = text.replace(
+    /\[[^\]]*\/assets\/maplibre-[^\s'"\])]+\.js(?::\d+(?::\d+)?)?\]/gi,
+    "",
+  );
+  const matches = withoutBundle.matchAll(/(?:^|[\s([{"'])(https?:\/\/[^\s\]})"']+)/gi);
+  let sawBasemap = false;
+  for (const match of matches) {
+    try {
+      const parsed = new URL(match[1]);
+      if (
+        parsed.protocol === "https:" &&
+        parsed.hostname.toLowerCase() === BASEMAP_HOST &&
+        !parsed.port
+      ) {
+        sawBasemap = true;
+      } else {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return sawBasemap;
+}
 
 async function installDeterministicBasemap(page) {
   await page.route(/^https:\/\/tiles\.openfreemap\.org\//i, (route) =>
@@ -19,7 +45,7 @@ async function installDeterministicBasemap(page) {
 
 function isExpectedBasemapNoise(line) {
   const text = String(line || "");
-  if (!/^(?:error|warning):/i.test(text) || !BASEMAP_RX.test(text)) return false;
+  if (!/^(?:error|warning):/i.test(text) || !hasExpectedBasemapOrigin(text)) return false;
   if (/Failed to load resource/i.test(text)) return true;
   if (!MAPLIBRE_BUNDLE_RX.test(text)) return false;
   return /AJAXError:\s*Failed to fetch|TypeError:\s*Failed to fetch/i.test(text);
@@ -46,6 +72,8 @@ function unexpectedBrowserErrors(
   return (logs || []).filter((line) => {
     const text = String(line || "");
     if (!fatalPrefix.test(text)) return false;
+    // Uncaught page errors are never waived, even if their message echoes Playwright text.
+    if (/^pageerror:/i.test(text)) return true;
     if (
       allowServiceWorkerRegistrationBlocked &&
       /Service Worker registration blocked by Playwright/.test(text)

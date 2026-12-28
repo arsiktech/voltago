@@ -164,6 +164,17 @@ using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
   in light and dark at 320, 390 and 1440px, with true touch emulation on phones.
 - Coverage warnings use complete, bounded driver-facing copy. Raw transport diagnostics
   are not rendered, and a generic no-live hint does not duplicate a coverage warning.
+- Upstream freshness fails closed per mode (`overview` / `live`) on `/api/chargers` HTTP
+  errors (`503`), offline fallbacks, stale fallbacks without `fresh_live_authority`, and
+  `/api/station` HTTP `409` snapshot rotations until a genuinely new non-stale HTTP `200`
+  succeeds after the failure. During an outage or rotation, cached filter queries (`Free`,
+  numeric caps within React Query's 30s `staleTime`), Saved cards, MapLibre pins/popups,
+  closest-route navigation, and cached `StationDetails` reopens mask positive price,
+  tariff, and free-tier claims (`price_stale`) while preserving non-tariff access
+  conditions and source links with explicit stale context, and suppressing
+  `Live · updated …`. HTTP `200` per-row `cache_stale` flat rates remain separate from
+  `price_stale`. Recovery invalidates pre-outage `chargers`, `overview`, `station-details`,
+  and `saved-chargers` queries. Saved-only lookup failures stay isolated from a healthy finder.
 
 ## Saved
 

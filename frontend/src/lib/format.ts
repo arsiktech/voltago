@@ -27,8 +27,21 @@ export function evidenceEuro(value: number): string {
   return `€${value.toLocaleString('en-IE', { minimumFractionDigits: 2, maximumFractionDigits: 6, useGrouping: false })}`
 }
 
+/** Detects positive pricing amounts, rate units, fee terms, or free-tier claims hidden when price_stale is set. */
+export function isTariffOrFreeClaim(text: string): boolean {
+  const value = text.trim()
+  if (!value) return false
+  return (
+    /(?:[€£$]\s*\d|\d+(?:[.,]\d+)?\s*(?:€|£|\$|eur(?:os?)?|gbp|usd|cent(?:imo|s|imos)?s?)\b|\b(?:eur|gbp|usd)\s*\d)/i.test(value) ||
+    /(?:\/|per\s+)(?:kwh|kw\b|hour|hora|hr|min(?:ute|uto)?|session|sesi[oó]n|charge|carga)\b/i.test(value) ||
+    /\b(?:kwh|tarif[as]?|tariff|hourly\s+rate|flat\s+rate|session\s+fee|minimum\s+charge|idle\s+fee|connection\s+fee|activation\s+fee|charging\s+cost|charging\s+fee|charging\s+price|charging\s+rate|price\s+per|cost\s+per|billed?\s+at|charged?\s+at|from\s+€|capped\s+at|discount(?:ed)?|promotional)\b/i.test(value) ||
+    /\b(?:free|gratis|gratuit[oa]s?|complimentary|sin\s+coste|no\s+charge|zero\s+cost|0\s*€|€\s*0)\b/i.test(value)
+  )
+}
+
 /** A schedule's lowest rate may be hours away. Keep it in Details, not the current comparison. */
 export function finderPrice(st: Station): number | null {
+  if (st.price_stale) return null
   const status = st.price_window_status
   let amount = st.price_min ?? (st.is_free === true ? 0 : null)
   if (st.pricing?.some(w => w.valid_from || w.valid_until || w.days || w.hours_unpublished)) {
@@ -44,6 +57,7 @@ export function finderPrice(st: Station): number | null {
 }
 
 export function priceText(st: Station): string {
+  if (st.price_stale) return '—'
   const value = finderPrice(st)
   if (value === 0) return 'Free'
   if (value !== null) return evidenceEuro(value)
@@ -52,6 +66,7 @@ export function priceText(st: Station): string {
 }
 
 export function priceUnit(st: Station): string {
+  if (st.price_stale) return ''
   const value = finderPrice(st)
   if (value !== null) return value === 0 ? '' : '/kWh'
   return knownAmount(st.tariff_details?.hour_eur) ? '/hour' : ''
@@ -65,6 +80,11 @@ function knownAmount(value?: number | null): value is number {
 export function tariffNotes(st: Station): string[] {
   const tariff = st.tariff_details
   if (!tariff) return []
+  if (st.price_stale) {
+    return [...new Set((tariff.conditions || [])
+      .filter((note) => typeof note === 'string' && note.trim() && !isTariffOrFreeClaim(note))
+      .map((note) => note.trim()))]
+  }
   const notes: string[] = []
   const minimum = tariff.minimum_eur ?? tariff.components?.find((c) => c.type === 'MINIMUM')?.price
   if (knownAmount(minimum)) notes.push(`Minimum charge €${minimum.toFixed(2)}`)
@@ -101,7 +121,7 @@ export function sourcePageConnectors(st: Station): Connector[] {
 
 /** A numeric/free price is displayable as a map price only with explicit evidence. */
 export function hasVerifiedPrice(st: Station): boolean {
-  return st.cache_stale !== true && st.verification?.price_verified === true
+  return st.cache_stale !== true && st.price_stale !== true && st.verification?.price_verified === true
 }
 
 function isPublicWebHostname(rawHostname: string): boolean {
@@ -442,7 +462,7 @@ export function isMapLocationVerified(st: Station): boolean {
 
 export function hasLiveStatus(st: Station): boolean {
   const level = st.verification?.level
-  return !st.lead && !st.cache_stale && st.verification?.live_verified === true &&
+  return !st.lead && !st.cache_stale && !st.price_stale && st.verification?.live_verified === true &&
     (!level || level === 'live')
 }
 
@@ -799,6 +819,7 @@ export function statusTrustSummary(args: {
  * showing a clock chip for it would imply a schedule that doesn't exist.
  */
 export function tariffWindow(st: Station): TariffWindowInfo | null {
+  if (st.price_stale) return null
   const windows = st.pricing || []
   const timeBound = windows.some((w) => w.valid_from || w.valid_until || w.days || w.hours_unpublished)
   if (!timeBound) return null

@@ -3,6 +3,7 @@ import type { Station } from '../types'
 import { stationDetailsQueryOptions, TransportError } from '../lib/api'
 import { connectorInventoryText, stationPhoto } from '../lib/format'
 import { stationTitle } from '../lib/provider'
+import { isStationDetailsStale, maskStaleStation, useOptionalUpstreamFreshness, useUpstreamFreshness } from '../lib/stationFreshness'
 import { stationSourceReference } from '../lib/stationSource'
 import { SourceProvenance } from './SourceProvenance'
 import { VehicleEstimate } from './VehicleEstimate'
@@ -12,7 +13,7 @@ import { StationConditions } from './StationConditions'
 function Evidence({ st }: { st: Station }) {
   const photo = stationPhoto(st)
   return <>
-    <PriceEvidence items={st.price_evidence} />
+    <PriceEvidence items={st.price_stale ? undefined : st.price_evidence} />
     {st.connectors && st.connectors.length > 0 && (
       <section className="mt-3 space-y-2" aria-label="Connector inventory">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Connectors</h3>
@@ -44,34 +45,49 @@ function Evidence({ st }: { st: Station }) {
 
 function DeferredEvidence({ st, snapshot }: { st: Station; snapshot: string }) {
   const client = useQueryClient()
+  const freshness = useUpstreamFreshness()
   const query = useQuery(stationDetailsQueryOptions(st.id, snapshot))
-  const changed = query.error instanceof TransportError && query.error.status === 409
+  const detailState = isStationDetailsStale(freshness, st, query.data, snapshot)
+  const changed = detailState.rotated || (query.error instanceof TransportError && query.error.status === 409)
   const waiting = query.isPending || query.isFetching
-  // A failed/paused refresh must not turn cached evidence into a fresh claim.
-  if (query.isPaused || query.isError || waiting) {
+  const maskedBase = detailState.stale ? maskStaleStation(st) : st
+  // A failed/paused refresh or rotated snapshot must not turn cached evidence into a fresh claim.
+  if (changed || query.isPaused || query.isError || waiting) {
     return <>
       <div role="status" className="mt-3 space-y-2 text-sm text-muted">
         <p>{query.isPaused ? 'Full source details are unavailable offline. Saved source links remain below.'
           : changed ? 'The catalogue has changed. Refresh chargers to load current source details.'
           : waiting ? 'Loading source details…'
           : 'Source details could not load. Check your connection or use a source link below.'}</p>
-        {!waiting && !query.isPaused && (
+        {(!waiting || changed) && !query.isPaused && (
           <button className="min-h-11 rounded-xl border border-border px-3 py-2 font-semibold text-fg"
             onClick={() => { if (changed) void client.invalidateQueries({ queryKey: ['chargers'] }); else void query.refetch() }}>
             {changed ? 'Refresh chargers' : 'Retry details'}
           </button>
         )}
       </div>
-      <PriceEvidence items={st.price_evidence} />
-      <SourceProvenance st={st} />
+      <PriceEvidence items={maskedBase.price_stale ? undefined : maskedBase.price_evidence} />
+      <SourceProvenance st={maskedBase} />
     </>
   }
-  return <Evidence st={{ ...query.data, price_evidence: query.data.price_evidence ?? st.price_evidence }} />
+  const merged: Station = { ...query.data, price_evidence: query.data.price_evidence ?? st.price_evidence }
+  const resolved = detailState.stale
+    ? maskStaleStation(merged)
+    : st.cache_stale ? { ...merged, cache_stale: true } : merged
+  return <Evidence st={resolved} />
 }
 
 /** Only mounted by an open disclosure. Directory detail never replaces the card/live row. */
 export default function StationDetails({ st }: { st: Station }) {
-  return <><StationConditions st={st} /><VehicleEstimate st={st} />{st.detail_snapshot
-    ? <DeferredEvidence key={`${st.id}:${st.detail_snapshot}`} st={st} snapshot={st.detail_snapshot} />
-    : <Evidence st={st} />}</>
+  const { snapshot, client } = useOptionalUpstreamFreshness()
+  const cachedDetail = st.detail_snapshot && client
+    ? client.getQueryData<Station>(stationDetailsQueryOptions(st.id, st.detail_snapshot).queryKey)
+    : undefined
+  const detailState = snapshot
+    ? isStationDetailsStale(snapshot, st, cachedDetail, st.detail_snapshot)
+    : { stale: st.price_stale === true, rotated: false }
+  const effectiveSt = detailState.stale ? maskStaleStation(st) : st
+  return <><StationConditions st={effectiveSt} /><VehicleEstimate st={effectiveSt} />{effectiveSt.detail_snapshot
+    ? <DeferredEvidence key={`${effectiveSt.id}:${effectiveSt.detail_snapshot}`} st={effectiveSt} snapshot={effectiveSt.detail_snapshot} />
+    : <Evidence st={effectiveSt} />}</>
 }
