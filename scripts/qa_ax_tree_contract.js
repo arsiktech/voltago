@@ -323,13 +323,13 @@ async function main() {
   }
 
   // --- Status / trust surface ---------------------------------------------------------
-  if (!/(Saved chargers · not live|Refreshing known chargers)/.test(dom.liveStatusText)) {
+  if (!/(Charger directory · not live|Refreshing known chargers)/.test(dom.liveStatusText)) {
     failures.push(`overview trust status row text is empty or drifted: "${dom.liveStatusText}"`);
   }
   if (!/\d+ leads · not live/.test(dom.liveStatusText)) {
     failures.push(`overview not-live count badge missing from status row: "${dom.liveStatusText}"`);
   }
-  if (!findAx(nodes, { name: /^(Saved chargers · not live|Refreshing known chargers…)$/ })) {
+  if (!findAx(nodes, { name: /^(Charger directory · not live|Refreshing known chargers…)$/ })) {
     failures.push("AX tree missing overview trust status text");
   }
   if (!findAx(nodes, { name: /^\d+ leads · not live$/ })) {

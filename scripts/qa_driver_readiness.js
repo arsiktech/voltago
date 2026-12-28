@@ -262,7 +262,7 @@ async function main() {
       const section = document.querySelector("section");
       const dot = section && section.querySelector(".live-dot");
       const status = dot && dot.parentElement ? dot.parentElement.textContent || "" : "";
-      return /Saved chargers · not live/.test(status) && !/Refreshing/.test(status);
+      return /Charger directory · not live/.test(status) && !/Refreshing/.test(status);
     },
     null,
     { timeout: 30000 },

@@ -778,7 +778,7 @@ export function statusTrustSummary(args: {
   // In nearby mode the instant intelligence layer remains visible while live data loads and
   // after a live-source failure. Its cards are useful backups, but they have no live authority.
   if (sourceBackedOnly) {
-    return { label: 'Saved chargers · not live', badge: `${leadCount} leads · not live` }
+    return { label: 'Charger directory · not live', badge: `${leadCount} leads · not live` }
   }
   if (isFetching) {
     return {
@@ -786,7 +786,7 @@ export function statusTrustSummary(args: {
       badge: overview ? `${leadCount} leads · not live` : `${liveReady} live · ${leadCount} leads`,
     }
   }
-  if (overview) return { label: 'Saved chargers · not live', badge: `${leadCount} leads · not live` }
+  if (overview) return { label: 'Charger directory · not live', badge: `${leadCount} leads · not live` }
   return {
     label: updated ? `Live · updated ${updated}` : 'Live',
     badge: `${liveReady} live · ${leadCount} leads`,

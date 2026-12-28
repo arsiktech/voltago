@@ -11,6 +11,7 @@ import {
   displayName,
   chooseChargersData,
   inViewport,
+  hasLiveStatus,
   isMapLocationVerified,
   isRouteReady,
   mapsUrl,
@@ -614,17 +615,19 @@ export default function App() {
   }
 
   const updated = query.dataUpdatedAt ? ageText(new Date(query.dataUpdatedAt).toISOString()) : ''
+  const noLiveMatches = visibleRows.length > 0 && !visibleRows.some(hasLiveStatus)
+  const sourceBackedOnly = usingInstant || liveFailed || responseNotLive || noLiveMatches
+  const trustIsNotLive = overview || sourceBackedOnly
   const trustStatus = statusTrustSummary({
     overview,
-    sourceBackedOnly: usingInstant || liveFailed || responseNotLive,
+    sourceBackedOnly,
     isFetching: query.isFetching,
-    stale: effectiveData?.cache?.stale === true,
-    mixedLive: responseMixedLive,
+    stale: effectiveData?.cache?.stale === true || (noLiveMatches && visibleRows.some(row => row.cache_stale)),
+    mixedLive: responseMixedLive && !noLiveMatches,
     updated,
     liveReady,
     leadCount,
   })
-  const trustIsNotLive = overview || usingInstant || liveFailed || responseNotLive
 
   const showAreaPill =
     viewport != null &&
@@ -692,7 +695,7 @@ export default function App() {
         icon: 'offline',
         tone: 'danger',
         title: 'Live data unavailable',
-        message: 'Saved chargers are not live. Check the source before driving.',
+        message: 'Directory results are not live. Check the source before driving.',
         actionLabel: 'Try live again',
       }
     : usingInstant
@@ -700,7 +703,7 @@ export default function App() {
           icon: 'loading',
           tone: 'warn',
           title: 'Live check running',
-          message: 'Saved chargers are not live while we check.',
+          message: 'Directory results are not live while we check.',
         }
       : overview
         ? {
@@ -1080,7 +1083,7 @@ export default function App() {
                 transition={smoothSpring}
               >
                 <p className="discovery-title">Find your next charge<span className="text-mark">.</span></p>
-                <p className="discovery-intro">Free first. Cheap next. Always know what to check.</p>
+                <p className="discovery-intro">Nearby results prioritize live availability, then distance.</p>
               </motion.div>
             )}
           </AnimatePresence>
@@ -1160,6 +1163,7 @@ export default function App() {
             )}
             {/* role=status: screen readers hear the auto-refresh happen (qa_realtime_refresh). */}
             <motion.div
+              hidden={!effectiveData || (showSaved && !visibleRows.length)}
               className="relative flex items-center gap-2 overflow-hidden rounded-lg px-0.5 py-0.5 text-xs"
               role="status"
               aria-live="polite"
@@ -1215,7 +1219,7 @@ export default function App() {
             </AnimatePresence>
             {overviewFailed && (
               <div role="status" className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-2 px-3 text-xs">
-                <span>{query.isPaused ? 'Offline.' : 'Refresh failed.'} Showing saved charger data.</span>
+                <span>{query.isPaused ? 'Offline.' : 'Refresh failed.'} Showing stored charger data.</span>
                 <button type="button" className="min-h-11 shrink-0 font-semibold underline" disabled={query.isFetching}
                   onClick={() => query.refetch()}>Retry refresh</button>
               </div>
