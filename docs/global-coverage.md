@@ -173,7 +173,7 @@ vehicle-profile limitations and which operator integrations still need an API.
 | Vehicles | Connector evidence supports discovery; no make/model/year/adapter compatibility certification |
 | Prices | Native currency/raw tariff retained; only suitable structured EUR/kWh enters the existing euro comparison |
 | Unknown evidence | Unknown price is not free, a snapshot is not live, parking remains a separate claim |
-| Clients | Web/PWA and native iOS; Python standard-library backend; no native Android client introduced |
+| Clients | Web/PWA and native iOS |
 | Operations | Candidate build, source manifests, delta/canary gates, runtime source-health, existing Docker/refresh infrastructure |
 
 The legacy price filter still expresses a euro cap; this implementation does not
