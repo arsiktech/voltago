@@ -48,6 +48,7 @@ function unexpectedBrowserErrors(
     if (!fatalPrefix.test(text)) return false;
     if (
       allowServiceWorkerRegistrationBlocked &&
+      !/^pageerror:/i.test(text) &&
       /Service Worker registration blocked by Playwright/.test(text)
     ) {
       return false;

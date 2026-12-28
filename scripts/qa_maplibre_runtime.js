@@ -540,7 +540,7 @@ async function regionalOverviewCoverage(browser) {
 async function unifiedFreshnessAndSavedOnMap(browser, mapChunk, allowed) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce", serviceWorkers: "block" });
   const page = await ctx.newPage(); record(page, "freshness-503");
-  let snap = "1".repeat(64), fail = false, mode = "fresh", release;
+  let snap = "1".repeat(64), fail = false, mode = "fresh", chargerReqs = 0, release;
   const ready = new Promise((r) => { release = r; });
   const baseLive = { ...leads[0], lead: false, reliability: "live", available: 2, total_evse: 2, connector_summary: { available: 2, total: 2, max_power_kw: 22 }, verification: { location_verified: true, price_verified: true, live_verified: true, level: "live" }, decision: { level: "go", label: "Go now" } };
   const live = { ...baseLive, id: "m-live", name: "Madrid Live", lat: 40.415, lon: -3.71, ...windowedTariff(0, "Free · 08:00–22:00") };
@@ -560,7 +560,7 @@ async function unifiedFreshnessAndSavedOnMap(browser, mapChunk, allowed) {
       return ok({ results: [{ name: c ? "Centro" : "Madrid", label: "Madrid, Spain", lat: 40.4185, lon: -3.703, bbox: c ? bx(40.4, -3.74, 40.44, -3.68) : mode === "narrow" ? bx(40.35, -3.8, 40.55, -3.6) : bx(40.41, -3.716, 40.427, -3.69) }] });
     }
     if (u.pathname === "/api/chargers") {
-      await ready; if (fail) return err();
+      await ready; chargerReqs += 1; if (fail) return err();
       const ov = u.searchParams.get("overview") === "true", asOv = (r) => ({ ...r, lead: true, reliability: "official_directory" }), nar = mode === "narrow";
       const stations = ov ? [] : nar ? [outer, inner] : [{ ...live, detail_snapshot: snap }];
       const ls = nar ? (ov ? [asOv(outer), asOv(inner)] : []) : (ov ? [asOv(live), paid] : [paid]).map((r) => ({ ...r, detail_snapshot: snap }));
@@ -577,6 +577,13 @@ async function unifiedFreshnessAndSavedOnMap(browser, mapChunk, allowed) {
   await card("m-live").waitFor();
 
   await searchPlace(page, "Madrid"); await page.getByText("1 Go now option nearby", { exact: true }).waitFor(); await pins(2, 2, ["m-live", "m-paid"]);
+  // Warm cached Free and €0.40 filter query keys inside React Query's 30s staleTime, then return uncapped.
+  await Promise.all([page.waitForResponse((r) => r.url().includes("/api/chargers") && r.url().includes("max_price=0.00") && !r.url().includes("overview=true")), freeChip.click()]);
+  await pins(1, 1, ["m-live"]);
+  await Promise.all([page.waitForResponse((r) => r.url().includes("/api/chargers") && r.url().includes("max_price=0.40") && !r.url().includes("overview=true")), setMaxPrice(page, 0.4)]);
+  await pins(2, 2, ["m-live", "m-paid"]);
+  await setMaxPrice(page, null); await page.waitForTimeout(350); await pins(2, 2, ["m-live", "m-paid"]);
+
   await savedBtn.click(); await card("c-saved").waitFor(); assert((await card("c-saved").innerText()).includes("Outside current search area")); await pins(1, 1, ["m-live"]);
   await savedBtn.click(); await pins(2, 2, ["m-live", "m-paid"]);
   const pt = await page.evaluate(() => { const m = window.__qaMap, f = m.queryRenderedFeatures({ layers: ["station-dot"] }).find((x) => x.properties.id === "m-live"), p = m.project(f.geometry.coordinates), r = m.getCanvas().getBoundingClientRect(); return { x: r.left + p.x, y: r.top + p.y }; });
@@ -585,16 +592,38 @@ async function unifiedFreshnessAndSavedOnMap(browser, mapChunk, allowed) {
 
   fail = true; await refreshBtn.click(); await pins(2, 0, ["m-live", "m-paid"]);
   await page.waitForFunction(() => { const t = document.querySelector(".volta-popup")?.textContent || ""; return t.includes("Charging price") && t.includes("Unknown") && t.includes("Price window unconfirmed: Free · 08:00–22:00"); });
+  await page.getByText("Live data unavailable", { exact: true }).waitFor();
   assert(await closest.count() === 0);
-  await freeChip.click(); await pins(0, 0, []); await page.locator(".volta-popup").waitFor({ state: "detached" });
-  await savedBtn.click(); await page.getByText("No saved chargers match these filters.", { exact: false }).waitFor();
-  await freeChip.click();
-  for (const id of ["c-saved", "m-live"]) { await card(id).waitFor(); const t = await card(id).innerText(); assert(t.includes("Unknown") && !/\bFree\b/.test(t)); }
 
-  fail = false; snap = "2".repeat(64); await refreshBtn.click();
-  await page.waitForFunction(() => (document.querySelector('[data-station="c-saved"]')?.textContent || "").includes("Free"));
-  await savedBtn.click(); await pins(2, 2, ["m-live", "m-paid"]); await closest.waitFor();
-  checks.push({ name: "live 503 fails closed across map/popup/Saved/route and recovers on 200", ok: true });
+  // Revisit cached Free and €0.40 queries within 30s staleTime during continuing 503 (zero new requests).
+  const reqsBeforeCacheRevisit = chargerReqs;
+  await freeChip.click(); await page.waitForTimeout(450);
+  assert(chargerReqs === reqsBeforeCacheRevisit, "Cached Free revisit unexpectedly fired a network request");
+  await pins(0, 0, []); await page.locator(".volta-popup").waitFor({ state: "detached" });
+  await page.getByText("Live data unavailable", { exact: true }).waitFor();
+  assert(await closest.count() === 0 && await page.locator("[data-station]").count() === 0 && await page.locator(".pill-go").count() === 0);
+  assert(!/\b1 live\b/i.test(await page.locator(".discovery-status").innerText()));
+  await savedBtn.click(); await page.getByText("No saved chargers match these filters.", { exact: false }).waitFor();
+  assert(!/\b1 live\b/i.test(await page.locator(".discovery-status").innerText()));
+  await savedBtn.click();
+  await setMaxPrice(page, 0.4); await page.waitForTimeout(450);
+  assert(chargerReqs === reqsBeforeCacheRevisit, "Cached €0.40 revisit unexpectedly fired a network request");
+  await pins(0, 0, []); await page.getByText("Live data unavailable", { exact: true }).waitFor();
+  assert(await closest.count() === 0 && await page.locator("[data-station]").count() === 0);
+  await setMaxPrice(page, null); await page.waitForTimeout(350);
+  await savedBtn.click();
+  for (const id of ["c-saved", "m-live"]) { await card(id).waitFor(); const t = await card(id).innerText(); assert(t.includes("Unknown") && !/\bFree\b/.test(t) && !t.includes("Go now")); }
+  assert(!/\b1 live\b/i.test(await page.locator(".discovery-status").innerText()));
+  await savedBtn.click(); await freeChip.click(); await pins(0, 0, []);
+
+  // Genuine HTTP 200 recovery via Try live again on Free restores all views cleanly.
+  fail = false; snap = "2".repeat(64); await btn("Try live again").click();
+  await pins(1, 1, ["m-live"]); await closest.waitFor(); await card("m-live").waitFor();
+  assert((await card("m-live").innerText()).includes("Go now"));
+  await freeChip.click(); await pins(2, 2, ["m-live", "m-paid"]); await closest.waitFor();
+  await savedBtn.click(); await page.waitForFunction(() => (document.querySelector('[data-station="c-saved"]')?.textContent || "").includes("Free"));
+  await savedBtn.click();
+  checks.push({ name: "live 503 fails closed across cached filters, map/popup/Saved/route and recovers on 200", ok: true });
 
   mode = "narrow";
   await searchPlace(page, "Madrid wide"); await page.getByText("2 Go now options nearby", { exact: true }).waitFor(); await pins(2, 2, ["m-out", "m-in"]);
@@ -603,13 +632,20 @@ async function unifiedFreshnessAndSavedOnMap(browser, mapChunk, allowed) {
   await searchPlace(page, "Centro"); await pins(0, 0, []); assert(await closest.count() === 0 && await page.getByText(/Go now option/).count() === 0);
   checks.push({ name: "narrowed bbox drops outside pins & route with/without Open now", ok: true });
 
-  const vProbe = []; page.on("console", (m) => vProbe.push({ type: m.type(), scenario: "freshness-503", text: m.text(), url: m.location()?.url || "" }));
-  await page.route("**/api/vehicles", (r) => r.fulfill({ status: 503, json: { error: "outage" } }));
-  await page.evaluate(() => fetch("/api/vehicles").catch(() => undefined)); await page.waitForTimeout(150);
-  const vErrs = vProbe.filter((e) => e.url.includes("/api/vehicles"));
-  assert(vErrs.length > 0 && vErrs.every((e) => !isExpectedInjectedHttpError(e, allowed)) && filterUnexpectedBrowserEntries(vErrs, { allowedHttpErrors: allowed, includeWarnings: true, allowServiceWorkerRegistrationBlocked: true }).length === vErrs.length);
-  for (let i = logEntries.length - 1; i >= 0; i--) if (logEntries[i].url.includes("/api/vehicles")) logEntries.splice(i, 1);
-  checks.push({ name: "unrelated /api/vehicles 503 fatal", ok: true });
+  // Isolated probe page (never recorded into shared logEntries, never mutating prior errors).
+  const probePage = await ctx.newPage(), probeEntries = [];
+  probePage.on("console", (m) => probeEntries.push({ type: m.type(), scenario: "freshness-503", text: m.text(), url: m.location()?.url || "" }));
+  await probePage.route(`${origin}/`, (r) => r.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title>probe</title>" }));
+  await probePage.route("**/api/vehicles", (r) => r.fulfill({ status: 503, json: { error: "outage" } }));
+  await probePage.goto(`${origin}/`, { waitUntil: "domcontentloaded", timeout: TIMEOUT });
+  await probePage.evaluate(() => fetch("/api/vehicles").catch(() => undefined)); await probePage.waitForTimeout(150);
+  await probePage.close();
+  const vErrs = probeEntries.filter((e) => e.url.includes("/api/vehicles"));
+  const priorVehicle503 = { type: "error", scenario: "supported", text: "Failed to load resource: the server responded with a status of 503 (Service Unavailable)", url: `${origin}/api/vehicles?prior=test` };
+  assert(vErrs.length > 0 && vErrs.every((e) => !isExpectedInjectedHttpError(e, allowed))
+    && filterUnexpectedBrowserEntries(vErrs, { allowedHttpErrors: allowed, includeWarnings: true, allowServiceWorkerRegistrationBlocked: true }).length === vErrs.length
+    && filterUnexpectedBrowserEntries([...logEntries, priorVehicle503], { allowedHttpErrors: allowed, includeWarnings: true, allowServiceWorkerRegistrationBlocked: true, ignoreChromiumReadPixels: true }).length >= 1);
+  checks.push({ name: "unrelated /api/vehicles 503 stays fatal without mutating prior logs", ok: true });
   await ctx.close();
 }
 

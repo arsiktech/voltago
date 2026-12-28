@@ -3,9 +3,9 @@ import { renderToStaticMarkup as render } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Bbox, Station } from '../types'
 import { chargersQueryKey, chargersQueryOptions, savedChargersQueryOptions, stationDetailsQueryOptions } from './api'
-import { DEFAULT_FILTERS as DF, finderPrice, hasLiveStatus, hasVerifiedPrice, isRouteReady, passesFilters, priceText, priceUnit, tariffWindowText } from './format'
+import { DEFAULT_FILTERS as DF, chooseChargersData, finderPrice, hasLiveStatus, hasVerifiedPrice, isRouteReady, passesFilters, priceText, priceUnit, tariffWindowText } from './format'
 import { mapPinPreview, stationPrice } from './stationPresentation'
-import { getFreshnessStore, isQueryInvalidatedByRotation, maskStaleStation, missingSavedLookupIds, projectFinderState } from './stationFreshness'
+import { getFreshnessStore, isModeOutageActive, isQueryInvalidatedByRotation, maskStaleStation, missingSavedLookupIds, projectFinderState } from './stationFreshness'
 import { chargingEstimate, exampleVehicle } from './vehicles'
 import { StationCard } from '../components/StationCard'
 import { StationConditions } from '../components/StationConditions'
@@ -135,6 +135,62 @@ describe('409 rotation & Details reopen', () => {
     const unk = 'Charging cost: Unknown', unc = 'Price window unconfirmed: €0.34/kWh · 08:00–22:00'
     expect(has(render(<QueryClientProvider client={client}><StationDetails st={st} /></QueryClientProvider>), unk, unc, 'Refresh chargers', 'Cached 200.')).toEqual([true, true, true, false])
     expect(has(render(<StationDetails st={maskStaleStation(mk({ id: 'r5', detail_snapshot: undefined, tariff_details: { text: '€0.34/kWh' } }))} />), unk, unc, '€0.34/kWh</p>')).toEqual([true, true, false])
+    off(); client.clear()
+  })
+
+  it('keeps cached filter queries fail-closed during a continuing mode outage until fresh HTTP 200', async () => {
+    let status = 200, staleResp = false
+    const freeRow = mkL({ id: 'm-f', ...win(0, 'Free · 08:00–22:00') }), paidRow = mk({ id: 'm-p', lat: 40.42, lon: -3.7 })
+    const cachedTen = mk({ id: 'c10', price_min: 0.1, cache_stale: true, ...flat })
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = new URL(url, 'http://v.local')
+      if (u.pathname !== '/api/chargers') return { ok: false, status: 404 }
+      if (status !== 200) return { ok: false, status }
+      if (u.searchParams.get('overview') === 'true') return ok({ stations: [], leads: [paidRow, cachedTen], cache: { stale: false } })
+      return ok({ stations: [freeRow], leads: [paidRow, cachedTen], cache: { stale: staleResp, fresh_live_authority: !staleResp } })
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } }), store = getFreshnessStore(client), off = store.subscribe(() => {})
+    const coords = { lat: 40.417, lon: -3.704 }
+    const allO = chargersQueryOptions({ filters: DF, coords, bbox: WIDE, overview: false })
+    const freeO = chargersQueryOptions({ filters: flt({ maxPrice: 0 }), coords, bbox: WIDE, overview: false })
+    const capO = chargersQueryOptions({ filters: flt({ maxPrice: 0.4 }), coords, bbox: WIDE, overview: false })
+    const ovO = chargersQueryOptions({ filters: DF, bbox: MAIN, overview: true, compact: true })
+    const active = (mode: 'live' | 'overview', key: readonly unknown[], isPlaceholderData = false) => {
+      const q = client.getQueryCache().find({ queryKey: key })
+      return isModeOutageActive(client, store.getSnapshot(), mode, key, q?.state.dataUpdatedAt ?? 0, isPlaceholderData)
+    }
+
+    await client.fetchQuery(allO); await client.fetchQuery(freeO); await client.fetchQuery(capO); await client.fetchQuery(ovO)
+    // HTTP 200 per-row cache_stale (cached-ten) must not trip mode outage.
+    expect([store.getSnapshot().modeFailedAt.size, active('live', freeO.queryKey), active('overview', ovO.queryKey)]).toEqual([0, false, false])
+
+    // Force uncapped live refresh to 503; cached Free and €0.40 keys (not errored, not placeholder) stay fail-closed.
+    status = 503
+    await expect(client.fetchQuery({ ...allO, staleTime: 0 })).rejects.toMatchObject({ status: 503 })
+    const freeEntry = client.getQueryCache().find({ queryKey: freeO.queryKey })!
+    const capEntry = client.getQueryCache().find({ queryKey: capO.queryKey })!
+    expect([freeEntry.state.status, capEntry.state.status, active('live', freeO.queryKey, false), active('live', capO.queryKey, false), active('overview', ovO.queryKey, false)]).toEqual(['success', 'success', true, true, false])
+
+    const instantLeads = [{ ...freeRow, lead: true }, paidRow]
+    const choice = chooseChargersData({ overview: false, live: client.getQueryData(freeO.queryKey), instant: { stations: [], leads: instantLeads }, isFetching: false, isPlaceholder: false, isError: active('live', freeO.queryKey, false), viewportBbox: WIDE })
+    expect(choice.liveFailed).toBe(true)
+    const pFree = projectFinderState({ effectiveData: choice.data, inventoryLeads: instantLeads, savedLookupStations: [], includeUnresolved: true, filters: flt({ maxPrice: 0 }), overview: false, originCoords: coords, scope: { bbox: WIDE, excludeBalearics: false, balearicBbox: BAL }, showSaved: true, signedIn: true, saved: sv('m-f'), newestFirst: true, globalStale: true, invalidatedSnapshots: new Set() })
+    expect([pFree.listRows, pFree.mapRows, pFree.routeReadyRows, pFree.saved.cards, pFree.saved.hasFilteredOut]).toEqual([[], [], [], [], true])
+
+    // Fresh HTTP 200 on Free recovers Free and marks pre-outage sibling (€0.40) invalidated so it refetches even within 30s staleTime.
+    status = 200
+    await client.fetchQuery({ ...freeO, staleTime: 0 })
+    expect([store.getSnapshot().modeFailedAt.has('live'), active('live', freeO.queryKey, false), capEntry.state.isInvalidated, active('live', capO.queryKey, false)]).toEqual([false, false, true, true])
+    await client.fetchQuery(capO)
+    expect(active('live', capO.queryKey, false)).toBe(false)
+
+    // Response-level stale fallback HTTP 200 also latches mode outage for cached filter keys.
+    staleResp = true
+    await client.fetchQuery({ ...allO, staleTime: 0 })
+    expect([store.getSnapshot().modeFailedAt.has('live'), active('live', freeO.queryKey, false)]).toEqual([true, true])
+    staleResp = false
+    await client.fetchQuery({ ...freeO, staleTime: 0 })
+    expect([store.getSnapshot().modeFailedAt.has('live'), active('live', freeO.queryKey, false)]).toEqual([false, false])
     off(); client.clear()
   })
 })

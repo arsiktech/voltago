@@ -2,7 +2,7 @@
 /* Real browser contract: defer directory evidence without losing usable cards. */
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
-const { filterUnexpectedBrowserEntries, installDeterministicBasemap, isExpectedInjectedHttpError, seedSaved, setMaxPrice, windowedTariff } = require('./qa_browser_harness');
+const { filterUnexpectedBrowserEntries, installDeterministicBasemap, isExpectedInjectedHttpError, seedSaved, setMaxPrice, unexpectedBrowserErrors, windowedTariff } = require('./qa_browser_harness');
 const baseUrl = (process.argv[2] || 'http://127.0.0.1:8773').replace(/\/$/, '');
 const chromePath = process.env.VOLTA_QA_CHROME;
 const snapshot = 'a'.repeat(64);
@@ -23,11 +23,11 @@ async function clickEnabled(loc) {
   await loc.page().waitForFunction((k) => [...document.querySelectorAll('button')].some((b) => (b.getAttribute('aria-label') === k || b.textContent?.trim() === k) && !b.disabled && b.isConnected), n);
   await loc.click();
 }
-const collect = (p, out, sc) => { p.on('console', (m) => out.push({ type: m.type(), scenario: sc(), text: m.text(), url: m.location()?.url || '' })); p.on('pageerror', (e) => out.push({ type: 'pageerror', scenario: sc(), text: e.message, url: '' })); };
-async function runReopen503And409CrossRegionSaved(browser, entries) {
+const collect = (p, out, pageErrors, sc) => { p.on('console', (m) => out.push({ type: m.type(), scenario: sc(), text: m.text(), url: m.location()?.url || '' })); p.on('pageerror', (e) => pageErrors.push(`[${sc()}] ${e.message}`)); };
+async function runReopen503And409CrossRegionSaved(browser, entries, pageErrors) {
   let sc = 'saved-fresh', snap = snapshot, cSt = 200, sSt = 200, dSt = 200;
   const savedReqs = [], ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
-  const page = await ctx.newPage(); collect(page, entries, () => sc); await installDeterministicBasemap(page);
+  const page = await ctx.newPage(); collect(page, entries, pageErrors, () => sc); await installDeterministicBasemap(page);
   const mk = (id, name, city, lat, lon, p, l) => ({ ...station, id, name, city, lat, lon, ...windowedTariff(p, l), connectors: [{ type: 'Type 2', label: 'Type 2', power_kw: 22, count: 2 }], verification: { location_verified: true, price_verified: true, live_verified: false, level: 'official' } });
   const inF = mk('qa:f', 'Val Free', 'Valencia', 39.47, -0.377, 0, 'Free · 08:00–22:00'), inP = mk('qa:p', 'Val Paid', 'Valencia', 39.472, -0.375, 0.34, '€0.34/kWh · 08:00–22:00');
   const outC = mk('qa:o', 'Can Out', 'Las Palmas', 28.12, -15.43, 0.25, '€0.25/kWh · 08:00–20:00'), byId = { 'qa:o': outC, 'qa:p': inP, 'qa:f': inF };
@@ -81,12 +81,12 @@ async function runReopen503And409CrossRegionSaved(browser, entries) {
 
 (async () => {
   const browser = await chromium.launch({ headless: true, ...(chromePath ? { executablePath: chromePath } : {}) });
-  const entries = [];
+  const entries = [], pageErrors = [];
   try {
     let scenario = 'details-core';
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
     const page = await context.newPage();
-    collect(page, entries, () => scenario);
+    collect(page, entries, pageErrors, () => scenario);
     await installDeterministicBasemap(page);
     let currentSnapshot = snapshot;
     let outcome = 'pending';
@@ -158,7 +158,7 @@ async function runReopen503And409CrossRegionSaved(browser, entries) {
     assert.equal(await card.getByText('Full deferred evidence confirmed.').count(), 0);
     await context.close();
 
-    await runReopen503And409CrossRegionSaved(browser, entries);
+    await runReopen503And409CrossRegionSaved(browser, entries, pageErrors);
 
     const allowedHttpErrors = [
       ['station-503', 503, '/api/station'], ['station-409', 409, '/api/station'], ['reopen-503', 503, '/api/chargers'],
@@ -167,6 +167,11 @@ async function runReopen503And409CrossRegionSaved(browser, entries) {
     const v503 = { type: 'error', scenario: 'reopen-503', text: 'Failed to load resource: the server responded with a status of 503 (Service Unavailable)', url: `${baseUrl}/api/vehicles` };
     assert.equal(isExpectedInjectedHttpError(v503, allowedHttpErrors), false);
     assert.equal(filterUnexpectedBrowserEntries([v503], { allowedHttpErrors }).length, 1);
+    const swPageErr = 'pageerror: Service Worker registration blocked by Playwright';
+    assert.deepEqual(unexpectedBrowserErrors([swPageErr], { allowServiceWorkerRegistrationBlocked: true }), [swPageErr]);
+    assert.equal(filterUnexpectedBrowserEntries([{ type: 'pageerror', scenario: 'reopen-503', text: 'Service Worker registration blocked by Playwright', url: '' }], { allowedHttpErrors, allowServiceWorkerRegistrationBlocked: true }).length, 1);
+    // Uncaught pageerror exceptions remain strictly unwaived (matching main).
+    assert.deepEqual(pageErrors, []);
     assert.deepEqual(filterUnexpectedBrowserEntries(entries, { allowedHttpErrors, allowServiceWorkerRegistrationBlocked: true }), []);
 
     // A failed optional chunk must not replace the usable card with its outer error boundary.

@@ -6,8 +6,14 @@ import { discoveryRows } from './discovery'
 import { inViewport, isMapLocationVerified, isRouteReady, passesFilters, sortNearbyBySafetyAndDistance } from './format'
 import type { SavedCharger } from './savedChargers'
 
+export type ChargerMode = 'live' | 'overview'
 export interface AreaScope { bbox: Bbox | null; excludeBalearics: boolean; balearicBbox: Bbox }
-export interface QueryFreshnessState { readonly invalidatedSnapshots: ReadonlySet<string>; readonly staleQueryVersions: ReadonlyMap<string, number>; readonly failedModes: ReadonlySet<string> }
+export interface QueryFreshnessState {
+  readonly invalidatedSnapshots: ReadonlySet<string>
+  readonly staleQueryVersions: ReadonlyMap<string, number>
+  readonly modeFailedAt: ReadonlyMap<ChargerMode, number>
+  readonly failedQueryVersions: ReadonlyMap<string, number>
+}
 export interface ProjectedFinderState {
   isStale: boolean; allRows: Station[]; listRows: Station[]; mapRows: Station[]; routeReadyRows: Station[]
   saved: { cards: Station[]; outsideAreaIds: ReadonlySet<string>; nonSelectableIds: ReadonlySet<string>; unresolved: SavedCharger[]; hasFilteredOut: boolean }
@@ -25,10 +31,11 @@ export const isResponseStaleFallback = (d: unknown): boolean => {
   return Boolean(r && typeof r === 'object' && (r.meta?.offline || r.cache?.offline || ((r.cache?.stale || r.cache?.live_failed) && !r.cache?.fresh_live_authority)))
 }
 
-const EMPTY: QueryFreshnessState = { invalidatedSnapshots: new Set(), staleQueryVersions: new Map(), failedModes: new Set() }
+const EMPTY: QueryFreshnessState = { invalidatedSnapshots: new Set(), staleQueryVersions: new Map(), modeFailedAt: new Map(), failedQueryVersions: new Map() }
 interface Store { subscribe: (fn: () => void) => () => void; getSnapshot: () => QueryFreshnessState }
 const stores = new WeakMap<QueryClient, Store>()
 const isErr = (e: unknown, p: (err: TransportError) => boolean) => e instanceof TransportError && p(e)
+const queryMode = (k: QueryKey): ChargerMode | null => k[0] === 'chargers' && (k[1] === 'live' || k[1] === 'overview') ? k[1] : null
 
 function createStore(client: QueryClient): Store {
   let state = EMPTY, unsub: (() => void) | null = null
@@ -38,22 +45,46 @@ function createStore(client: QueryClient): Store {
     for (const q of client.getQueryCache().getAll()) if (q.queryKey[0] === 'chargers' || q.queryKey[0] === 'saved-chargers') m.set(q.queryHash, q.state.dataUpdateCount)
     return m
   }
+  const modeVers = (base: ReadonlyMap<string, number>, mode: ChargerMode) => {
+    const m = new Map(base)
+    for (const q of client.getQueryCache().getAll()) if (queryMode(q.queryKey) === mode) m.set(q.queryHash, q.state.dataUpdateCount)
+    return m
+  }
   const syncInit = () => {
-    const snaps = new Set(state.invalidatedSnapshots)
+    const snaps = new Set(state.invalidatedSnapshots), mf = new Map(state.modeFailedAt), fqv = new Map(state.failedQueryVersions)
+    const maxFail: Partial<Record<ChargerMode, number>> = {}, maxOk: Partial<Record<ChargerMode, number>> = {}
+    let rotChanged = false, modeChanged = false
     for (const q of client.getQueryCache().getAll()) {
       const s = q.queryKey[2]
-      if (q.queryKey[0] === 'station-details' && q.state.status === 'error' && isErr(q.state.error, (e) => e.status === 409) && typeof s === 'string' && s) snaps.add(s)
+      if (q.queryKey[0] === 'station-details' && q.state.status === 'error' && isErr(q.state.error, (e) => e.status === 409) && typeof s === 'string' && s && !snaps.has(s)) {
+        snaps.add(s); rotChanged = true
+      }
+      const mode = queryMode(q.queryKey)
+      if (!mode) continue
+      const failed = (q.state.status === 'error' && !isErr(q.state.error, (e) => e.kind === 'cancelled')) || q.state.fetchStatus === 'paused' || (q.state.status === 'success' && isResponseStaleFallback(q.state.data))
+      if (failed) maxFail[mode] = Math.max(maxFail[mode] ?? 0, q.state.errorUpdatedAt || 0, q.state.dataUpdatedAt || 0, 1)
+      else if (q.state.status === 'success' && q.state.dataUpdatedAt > 0) maxOk[mode] = Math.max(maxOk[mode] ?? 0, q.state.dataUpdatedAt)
     }
-    if (snaps.size > state.invalidatedSnapshots.size) emit({ ...state, invalidatedSnapshots: snaps, staleQueryVersions: vers(state.staleQueryVersions) })
+    for (const mode of ['live', 'overview'] as const) {
+      const failTs = maxFail[mode] ?? 0
+      if (failTs > 0 && failTs >= (maxOk[mode] ?? 0) && mf.get(mode) !== failTs) {
+        mf.set(mode, failTs); modeChanged = true
+        for (const q of client.getQueryCache().getAll()) if (queryMode(q.queryKey) === mode && q.state.dataUpdatedAt <= failTs) fqv.set(q.queryHash, q.state.dataUpdateCount)
+      }
+    }
+    if (rotChanged || modeChanged) emit({ ...state, invalidatedSnapshots: snaps, staleQueryVersions: rotChanged ? vers(state.staleQueryVersions) : state.staleQueryVersions, modeFailedAt: mf, failedQueryVersions: fqv })
   }
   const onEvent = (ev: QueryCacheNotifyEvent) => {
-    const { invalidatedSnapshots: invS, staleQueryVersions: sv, failedModes: fm0 } = state
+    const { invalidatedSnapshots: invS, staleQueryVersions: sv, modeFailedAt: mf0, failedQueryVersions: fqv0 } = state
     if (ev.type === 'removed') {
-      if (!sv.has(ev.query.queryHash)) return
-      const m = new Map(sv); m.delete(ev.query.queryHash); return emit({ ...state, staleQueryVersions: m })
+      const hasS = sv.has(ev.query.queryHash), hasF = fqv0.has(ev.query.queryHash)
+      if (!hasS && !hasF) return
+      const m = hasS ? new Map(sv) : sv; if (hasS) (m as Map<string, number>).delete(ev.query.queryHash)
+      const f = hasF ? new Map(fqv0) : fqv0; if (hasF) (f as Map<string, number>).delete(ev.query.queryHash)
+      return emit({ ...state, staleQueryVersions: m, failedQueryVersions: f })
     }
     if (ev.type !== 'updated') return
-    const { query, action } = ev, [root, second, third] = query.queryKey
+    const { query, action } = ev, [root, , third] = query.queryKey
     if (root === 'station-details') {
       const snap = typeof third === 'string' && third ? third : null
       if ((action.type === 'error' || action.type === 'failed') && isErr(action.error, (e) => e.status === 409)) {
@@ -65,18 +96,34 @@ function createStore(client: QueryClient): Store {
       return
     }
     if (root !== 'chargers' && root !== 'saved-chargers') return
-    const mode = root === 'chargers' && (second === 'live' || second === 'overview') ? second : null
+    const mode = queryMode(query.queryKey)
     if (action.type === 'error' || action.type === 'failed' || action.type === 'pause') {
-      if (!mode || (action.type !== 'pause' && isErr(action.error, (e) => e.kind === 'cancelled')) || fm0.has(mode)) return
-      const fm = new Set(fm0); fm.add(mode); emit({ ...state, failedModes: fm })
+      if (!mode || (action.type !== 'pause' && isErr(action.error, (e) => e.kind === 'cancelled'))) return
+      const ts = Math.max(mf0.get(mode) ?? 0, Date.now(), query.state.errorUpdatedAt || 0, query.state.dataUpdatedAt || 0)
+      const mf = new Map(mf0); mf.set(mode, ts)
+      emit({ ...state, modeFailedAt: mf, failedQueryVersions: modeVers(fqv0, mode) })
     } else if (action.type === 'success') {
       const m = sv.has(query.queryHash) ? new Map(sv) : null
       m?.delete(query.queryHash)
-      const stale = mode ? isResponseStaleFallback(query.state.data) : false, chg = Boolean(mode && fm0.has(mode) !== stale)
-      if (!m && !chg) return
-      const fm = chg ? new Set(fm0) : fm0
-      if (mode && chg) { if (stale) (fm as Set<string>).add(mode); else (fm as Set<string>).delete(mode) }
-      emit({ ...state, staleQueryVersions: m ?? sv, failedModes: fm })
+      const stale = mode ? isResponseStaleFallback(query.state.data) : false
+      if (mode && stale) {
+        const ts = Math.max(mf0.get(mode) ?? 0, Date.now(), query.state.dataUpdatedAt || 0)
+        const mf = new Map(mf0); mf.set(mode, ts)
+        return emit({ ...state, staleQueryVersions: m ?? sv, modeFailedAt: mf, failedQueryVersions: modeVers(fqv0, mode) })
+      }
+      const hadF = fqv0.has(query.queryHash), prevFail = mode ? mf0.get(mode) : undefined
+      const clearsMode = Boolean(mode && prevFail !== undefined && query.state.dataUpdatedAt >= prevFail)
+      if (!m && !hadF && !clearsMode) return
+      const fqv = hadF ? new Map(fqv0) : fqv0
+      if (hadF) (fqv as Map<string, number>).delete(query.queryHash)
+      const mf = clearsMode ? new Map(mf0) : mf0
+      if (clearsMode && mode) (mf as Map<string, number>).delete(mode)
+      emit({ ...state, staleQueryVersions: m ?? sv, modeFailedAt: mf, failedQueryVersions: fqv })
+      if (clearsMode && mode) {
+        for (const q of client.getQueryCache().getAll()) {
+          if (q.queryHash !== query.queryHash && queryMode(q.queryKey) === mode && fqv.has(q.queryHash)) q.invalidate()
+        }
+      }
     }
   }
   return {
@@ -87,6 +134,12 @@ function createStore(client: QueryClient): Store {
 
 export const getFreshnessStore = (c: QueryClient): Store => { let s = stores.get(c); if (!s) { s = createStore(c); stores.set(c, s) }; return s }
 export const useQueryFreshness = (c: QueryClient): QueryFreshnessState => { const s = getFreshnessStore(c); return useSyncExternalStore(s.subscribe, s.getSnapshot, s.getSnapshot) }
+export const isModeOutageActive = (c: QueryClient, f: QueryFreshnessState, mode: ChargerMode, key: QueryKey, dataUpdatedAt: number, isPlaceholderData: boolean): boolean => {
+  const failedAt = f.modeFailedAt.get(mode)
+  if (failedAt !== undefined && (isPlaceholderData || dataUpdatedAt <= failedAt)) return true
+  const h = hashKey(key), v = f.failedQueryVersions.get(h)
+  return v !== undefined && c.getQueryCache().get(h)?.state.dataUpdateCount === v
+}
 export const isQueryInvalidatedByRotation = (c: QueryClient, f: QueryFreshnessState, key: QueryKey): boolean => {
   const h = hashKey(key), v = f.staleQueryVersions.get(h)
   return v !== undefined && c.getQueryCache().get(h)?.state.dataUpdateCount === v

@@ -29,7 +29,7 @@ import {
   writeSignedIn,
   type SavedCharger,
 } from './lib/savedChargers'
-import { hasRotatedQuery, isResponseStaleFallback, missingSavedLookupIds, projectFinderState, useQueryFreshness } from './lib/stationFreshness'
+import { hasRotatedQuery, isModeOutageActive, isResponseStaleFallback, missingSavedLookupIds, projectFinderState, useQueryFreshness } from './lib/stationFreshness'
 import type { Bbox, Coords, FilterKey, Filters, GeocodeResult, Station, Viewport } from './types'
 import { useTheme } from './hooks/useTheme'
 import { useGeolocation } from './hooks/useGeolocation'
@@ -433,13 +433,14 @@ export default function App() {
     filters: DEFAULT_FILTERS, overview: true, compact: true,
     bbox: committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox,
   })
-  const query = useChargers({
+  const activeQuery = {
     filters: requestFilters,
     coords: overview ? null : origin?.coords,
     bbox: overview ? (committedBbox ?? viewport?.bbox) : committedBbox,
     overview,
     compact: overview,
-  })
+  }
+  const query = useChargers(activeQuery)
   // Intelligence-first render: in live mode a parallel leads-only overview query (no live
   // fetch — served from the cached intel DB, ~instant) paints source-backed leads while the
   // bounded live-source fetch runs. Swapped in place when live data arrives;
@@ -451,6 +452,12 @@ export default function App() {
     compact: true,
     enabled: !overview,
   })
+  const queryClient = useQueryClient()
+  const freshness = useQueryFreshness(queryClient)
+  const qErr = (q: { isError: boolean; isPaused: boolean; failureCount: number }) => q.isError || q.isPaused || q.failureCount > 0
+  const activeMode = overview ? 'overview' : 'live'
+  const modeOutage = isModeOutageActive(queryClient, freshness, activeMode, chargersQueryKey(activeQuery), query.dataUpdatedAt, query.isPlaceholderData)
+  const queryFailed = qErr(query) || modeOutage
   const data = query.data
   const { data: effectiveData, usingInstant, liveFailed } = useMemo(
     () =>
@@ -460,10 +467,10 @@ export default function App() {
         instant: (overview ? inventory.data : instant.data) ?? catalogue.data,
         isFetching: query.isFetching,
         isPlaceholder: query.isPlaceholderData,
-        isError: query.isError || query.isPaused || query.failureCount > 0,
+        isError: queryFailed,
         viewportBbox: overview ? (viewport?.bbox ?? null) : committedBbox,
       }),
-    [overview, data, inventory.data, instant.data, catalogue.data, query.isFetching, query.isPlaceholderData, query.isError, query.isPaused, query.failureCount, viewport, committedBbox],
+    [overview, data, inventory.data, instant.data, catalogue.data, query.isFetching, query.isPlaceholderData, queryFailed, viewport, committedBbox],
   )
   const responseNotLive = responseHasNoLiveAuthority(effectiveData)
   const responseMixedLive = responseHasMixedLiveAuthority(effectiveData)
@@ -546,15 +553,12 @@ export default function App() {
   // own region when the shortcut owns scope; manually explored map bounds stay literal.
   const excludeBalearics = overview && committedBbox != null && region === 'Mainland'
 
-  const queryClient = useQueryClient()
-  const freshness = useQueryFreshness(queryClient)
   const scope = useMemo(() => ({ bbox: listScopeBbox, excludeBalearics, balearicBbox: REGIONS[2].bbox }), [listScopeBbox, excludeBalearics])
   const invLeads = inventory.data?.leads
   const instLeads = instant.data?.leads
   const savedLookupIds = useMemo(() => missingSavedLookupIds({ signedIn, saved, effectiveData, inventoryLeads: invLeads, instantLeads: instLeads, scope }), [signedIn, saved, effectiveData, invLeads, instLeads, scope])
   const savedOpts = savedChargersQueryOptions(savedLookupIds, showSaved && signedIn)
   const savedChargers = useQuery(savedOpts)
-  const qErr = (q: { isError: boolean; isPaused: boolean; failureCount: number }) => q.isError || q.isPaused || q.failureCount > 0
   const savedLookupFailed = signedIn && savedLookupIds.length > 0 && qErr(savedChargers)
   const savedLookupPending = showSaved && signedIn && savedLookupIds.length > 0 && savedChargers.isPending && !savedChargers.data && !savedLookupFailed
   const savedLookupSettled = !savedLookupIds.length || (!savedChargers.isPending && !savedChargers.isFetching)
@@ -565,8 +569,7 @@ export default function App() {
     !overview && chargersQueryKey({ filters: settledFilters, bbox: committedBbox, overview: true, compact: true }),
     showSaved && signedIn && savedLookupIds.length > 0 && savedOpts.queryKey,
   ])
-  const globalStale = qErr(query) || liveFailed || isResponseStaleFallback(effectiveData) ||
-    (query.isPlaceholderData && freshness.failedModes.has(overview ? 'overview' : 'live')) ||
+  const globalStale = queryFailed || liveFailed || isResponseStaleFallback(effectiveData) ||
     qErr(inventory) || (!overview && qErr(instant)) || savedLookupFailed || rotationStale
 
   const projected = useMemo(() => projectFinderState({
@@ -678,7 +681,7 @@ export default function App() {
   const regionShortcuts = inSpain ? REGIONS : [{ ...REGIONS[0], label: 'Spain' }]
   const scopeLabel = panelRows.length === 1 ? resultScopeLabel(filters).replace('chargers', 'charger') : resultScopeLabel(filters)
   const firstRouteReady = routeReadyRows[0]
-  const overviewFailed = overview && (query.isError || query.isPaused) && Boolean(effectiveData)
+  const overviewFailed = overview && queryFailed && Boolean(effectiveData)
   const areaMotionKey = overview ? 'overview' : committedBbox ? bboxKey(committedBbox) : 'nearby'
   const flowHintAction = overview && (geo.status === 'denied' || geo.status === 'unavailable')
     ? requestLocation
@@ -861,7 +864,7 @@ export default function App() {
     )
   } else if (query.isLoading && !effectiveData) {
     body = <LoadingCards />
-  } else if ((query.isError || query.isPaused) && !effectiveData) {
+  } else if (queryFailed && !effectiveData) {
     body = (
       <motion.div
         className="card p-5 text-center"
@@ -974,7 +977,7 @@ export default function App() {
   }
   const bodyKey = showSaved
     ? (!signedIn ? 'sign-in' : saved.length ? 'saved' : 'saved-empty')
-    : query.isLoading && !effectiveData ? 'loading' : (query.isError || query.isPaused) && !effectiveData ? 'error' : !panelRows.length ? 'empty' : 'list'
+    : query.isLoading && !effectiveData ? 'loading' : queryFailed && !effectiveData ? 'error' : !panelRows.length ? 'empty' : 'list'
 
   return (
     <div className="discovery-app relative h-[100dvh] w-full overflow-hidden" data-view={fullList ? 'list' : 'split'}>
