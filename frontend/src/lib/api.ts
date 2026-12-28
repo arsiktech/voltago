@@ -203,8 +203,9 @@ export function geocodeQueryOptions(query: string) {
   })
 }
 
-export function useGeocode(query: string) {
-  return useQuery(geocodeQueryOptions(query))
+export function useGeocode(query: string, active = true) {
+  const options = geocodeQueryOptions(query)
+  return useQuery({ ...options, enabled: active && options.enabled })
 }
 
 // NOTE: the old useIntel() hook was removed — it was never called. Intelligence-first render

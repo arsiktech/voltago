@@ -365,6 +365,7 @@ export default function App() {
   }, [filters.maxPrice])
   const requestFilters = { ...filters, maxPrice: requestMaxPrice }
   const [search, setSearch] = useState('')
+  const searchRef = useRef<HTMLInputElement>(null)
   const [showSaved, setShowSaved] = useState(false)
   const [signedIn, setSignedIn] = useState(() => {
     const storage = browserStorage()
@@ -880,16 +881,17 @@ export default function App() {
           >
             Broaden price
           </motion.button>
-          {search && (
-            <motion.button
-              onClick={() => setSearch('')}
-              whileTap={reduceMotion ? undefined : { scale: 0.96 }}
-              transition={pressSpring}
-              className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong"
-            >
-              Clear search
-            </motion.button>
-          )}
+          <motion.button
+            onClick={() => {
+              onSearchChange('')
+              searchRef.current?.focus()
+            }}
+            whileTap={reduceMotion ? undefined : { scale: 0.96 }}
+            transition={pressSpring}
+            className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong"
+          >
+            Search another place
+          </motion.button>
         </div>
       </motion.div>
     )
@@ -1012,6 +1014,8 @@ export default function App() {
 
       {/* The map popup is an enhancement. The panel always remains the accessible station path. */}
       <motion.section
+        role="main"
+        aria-label="Charger finder"
         className="discovery-panel bg-surface absolute z-20 flex min-h-0 flex-col overflow-hidden"
         initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 14 }}
         animate={{ opacity: 1, y: 0 }}
@@ -1036,8 +1040,8 @@ export default function App() {
               </motion.div>
             )}
           </AnimatePresence>
-          <div className="flex items-center gap-2">
-            <div className="min-w-0 flex-1"><SearchBar value={search} onChange={onSearchChange} onPlaceSelect={onPlaceSelect} /></div>
+          <div className="flex items-center gap-2" role="search" aria-label="Find chargers by place">
+            <div className="min-w-0 flex-1"><SearchBar ref={searchRef} value={search} onChange={onSearchChange} onPlaceSelect={onPlaceSelect} /></div>
             <IconButton label="Use my location" onClick={requestLocation}>
               <LocateFixed size={20} className={geo.status === 'locating' ? 'animate-pulse' : ''} />
             </IconButton>

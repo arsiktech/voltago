@@ -667,6 +667,9 @@
     border-radius: 24px 24px 0 0; border-bottom: 0; box-shadow: 0 -8px 28px -22px var(--fg); }
   .discovery-title, .discovery-intro { display: none; }
   .discovery-search { padding: 0 16px 12px; }
+  [data-view='split'] .place-suggestions [role='listbox'] {
+    max-height: min(18rem, calc(100dvh - var(--mobile-sheet-top) - 88px));
+  }
   .results-heading { padding: 8px 20px 6px; }
   .results-heading h1 { font-size: 16px; }
   .discovery-status { padding: 0 20px 8px; }
