@@ -56,8 +56,7 @@ function unexpectedBrowserErrors(
   });
 }
 
-// Strict per-step waiver for synthetic HTTP failures injected by a QA contract.
-// Requires exact HTTP status + non-empty URL matching pathname/urlPattern (+ optional scenario).
+// Strict per-step waiver: requires exact status + non-empty URL matching pathname/urlPattern (+ optional scenario).
 function isExpectedInjectedHttpError(e, allowed = []) {
   if (!e || e.type !== "error" || !e.url) return false;
   const m = /^Failed to load resource: the server responded with a status of (\d{3})\b/i.exec(String(e.text || ""));
@@ -68,9 +67,11 @@ function isExpectedInjectedHttpError(e, allowed = []) {
 }
 const filterUnexpectedBrowserEntries = (entries, { allowedHttpErrors = [], includeWarnings = false, allowServiceWorkerRegistrationBlocked = false, ignoreChromiumReadPixels = false } = {}) =>
   unexpectedBrowserErrors(
-    (entries || []).filter((e) => !isExpectedInjectedHttpError(e, allowedHttpErrors))
-      .map((e) => `${e.type}: ${e.scenario ? `[${e.scenario}] ` : ""}${e.text}${e.url ? ` (${e.url})` : ""}`)
-      .filter((line) => !(ignoreChromiumReadPixels && isChromiumReadPixelsDiagnostic(line))),
+    (entries || []).flatMap((e) => {
+      if (isExpectedInjectedHttpError(e, allowedHttpErrors)) return [];
+      const base = `${e.type}: ${e.scenario ? `[${e.scenario}] ` : ""}${e.text}`;
+      return ignoreChromiumReadPixels && isChromiumReadPixelsDiagnostic(base) ? [] : [`${base}${e.url ? ` (${e.url})` : ""}`];
+    }),
     { includeWarnings, allowServiceWorkerRegistrationBlocked },
   );
 const windowedTariff = (p, label) => ({ price_min: p, current_price_min: p, is_free: p === 0, pricing: [{ price: p, valid_from: "08:00", valid_until: "22:00", is_currently_valid: true }], price_window_status: { label, is_currently_within_standard: true, current_price_min: p } });
