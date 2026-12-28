@@ -4080,7 +4080,7 @@ def attach_community_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 RETAINED_PRICE_FIELDS = (
     "price_min", "price_max", "price_native_min", "price_native_max", "price_native_unit", "current_price_min",
     "price_label", "price", "tariff", "pricing", "price_window_status", "price_evidence", "charge_claim",
-    "claim_conflict", "free_condition", "insight",
+    "charge_price_claims", "resolved_tariff", "claim_conflict", "free_condition", "insight",
 )
 
 

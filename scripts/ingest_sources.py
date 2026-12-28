@@ -41,6 +41,7 @@ try:
     from .station_identity import identity_keys
     from .price_evidence import enrich_price_evidence, price_evidence_counts
     from .source_attribution import stamp_row
+    from .tariff_eligibility import ocpi_energy_components, resolved_tariff
 except ImportError:  # Direct `python3 scripts/ingest_sources.py` execution.
     from source_policy import (
         load_source_policy_exclusions,
@@ -53,6 +54,7 @@ except ImportError:  # Direct `python3 scripts/ingest_sources.py` execution.
     from station_identity import identity_keys
     from price_evidence import enrich_price_evidence, price_evidence_counts
     from source_attribution import stamp_row
+    from tariff_eligibility import ocpi_energy_components, resolved_tariff
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -594,6 +596,7 @@ def count_int(x: Any, default: int = 1) -> int:
 
 
 def price_from_text(text: str) -> Optional[float]:
+    """Legacy discovery hint only. Use tariff_eligibility.reference_prices for public rates."""
     low = text.lower().replace(" ", "")
     # "Free" must be a standalone price token, not a multi-word English phrase like
     # "Free publicly accessible" (which means access is open, not that charging is free).
@@ -2164,6 +2167,8 @@ def source_osm(records: List[Dict[str, Any]]) -> None:
             }
             row["source_fetched_at"] = oldest_contributing_source_timestamp([row]) or row.get("source_fetched_at")
             row["primary_source"] = primary_source_for(row)
+        if len(records) > before_add and records[-1]["price_min"] is not None:
+            records[-1]["resolved_tariff"] = resolved_tariff(records[-1])
     if failures:
         # Records from the tiles that DID answer are already in `records`; build_payload catches
         # this and files it in the payload's `errors` list. That is deliberate: a partially
@@ -3775,6 +3780,7 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
     base["source_details_evidence"] = proof
     if base.get("price_min") == 0 and item.get("price_min") is None and tariff_has_conditions_or_cost(tariff):
         base["price_min"] = None
+        base.pop("resolved_tariff", None)
         base["charge_claim"] = item.get("charge_claim")
         base["free_condition"] = item.get("free_condition")
         for key in ("pricing", "price_current", "price_max", "price_label"):
@@ -3912,6 +3918,8 @@ def dedupe(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         base["location_claim"] = preserved_location_claim(items, base)
         base["hardware_claim"] = hardware_claim_for(base)
         base["access_claim"] = access_claim_for(base)
+        if base.get("resolved_tariff"):
+            base["resolved_tariff"] = resolved_tariff(base)
         base["confidence"] = min(99, rank.get(base.get("reliability"), 50) + min(15, len(sources) * 3) - (15 if has_restricted_free else 0))
         merged_fetched_at = oldest_contributing_source_timestamp(items)
         if merged_fetched_at is not None:
@@ -4155,6 +4163,12 @@ def charge_price_candidates(items: Iterable[Dict[str, Any]]) -> List[Dict[str, A
                 "charge_claim": dict(claim) if claim else None,
                 "free_condition": candidate.get("free_condition") or "",
             }
+            # Older compact candidates omitted the evidence retained on the
+            # station. Only its selected claim can use that evidence.
+            selected = item.get("charge_claim") or {}
+            owner = item if (selected.get("source") == source and item.get("price_min") == price
+                             and str(selected.get("url") or "").rstrip("/") == key[0]) else candidate
+            tariff["resolved_tariff"] = resolved_tariff(owner)
             if candidate.get("pricing"):
                 tariff["pricing"] = list(candidate["pricing"])
             if candidate.get("tariff_details"):
@@ -4195,6 +4209,7 @@ def merge_charge_price(items: List[Dict[str, Any]], base: Dict[str, Any], *, pre
                        and it["source_url"].rstrip("/") == primary_url), eligible[0])
     base["price_min"] = chosen["price_min"]
     base["charge_claim"] = chosen["charge_claim"]
+    base["resolved_tariff"] = chosen["resolved_tariff"]
     base["free_condition"] = chosen["free_condition"]
     if chosen.get("pricing"):
         base["pricing"] = list(chosen["pricing"])
@@ -4443,6 +4458,8 @@ def merge_cross_source_duplicates(records: List[Dict[str, Any]], *, radius_km: f
         base["location_claim"] = preserved_location_claim(items, base)
         base["hardware_claim"] = hardware_claim_for(base)
         base["access_claim"] = access_claim_for(base)
+        if base.get("resolved_tariff"):
+            base["resolved_tariff"] = resolved_tariff(base)
         base["confidence"] = min(99, RELIABILITY_RANK.get(base.get("reliability"), 50) + min(15, len(srcs) * 3))
         merged_fetched_at = oldest_contributing_source_timestamp(items)
         if merged_fetched_at is not None:
@@ -5561,25 +5578,9 @@ MAPAREVE_PUBLIC_SOURCE = "MapaREVE public OCPI snapshot"
 
 
 def mapareve_energy_prices(connector: Dict[str, Any]) -> List[float]:
-    prices: List[float] = []
-    if not isinstance(connector, dict):
-        return prices
-    for tariff in connector.get("tariffs") or []:
-        if not isinstance(tariff, dict):
-            continue
-        elements = (tariff.get("tariff") or {}).get("elements")
-        if isinstance(elements, dict):
-            elements = [elements]
-        for element in elements or []:
-            if not isinstance(element, dict):
-                continue
-            for component in element.get("price_components") or []:
-                if not isinstance(component, dict) or str(component.get("type") or "").upper() != "ENERGY":
-                    continue
-                value = fnum(component.get("price"))
-                if value is not None:
-                    prices.append(value)
-    return prices
+    """Validated EUR energy amounts, including restricted rates."""
+    return [rate["eur_per_kwh"] for _, rate in ocpi_energy_components(connector, None, None)
+            if rate["eur_per_kwh"] is not None]
 
 
 def mapareve_display_name(row: Dict[str, Any]) -> str:
@@ -5638,6 +5639,7 @@ def parse_mapareve_public_pages(
             continue
         evses = [evse for evse in (row.get("evses") or []) if isinstance(evse, dict)]
         prices: List[float] = []
+        rates: List[Dict[str, Any]] = []
         connectors: List[Dict[str, Any]] = []
         power_values: List[float] = []
         status_counts: Dict[str, int] = defaultdict(int)
@@ -5650,15 +5652,19 @@ def parse_mapareve_public_pages(
             for connector in evse.get("connectors") or []:
                 if not isinstance(connector, dict):
                     continue
-                energy_prices = mapareve_energy_prices(connector)
+                standard = str(connector.get("standard") or "").strip()
+                label = connector_label_from_token(standard) or standard or "Unknown connector"
+                energy_prices = []
+                for value, rate in ocpi_energy_components(connector, label, evse.get("evse_id")):
+                    energy_prices.append(value)  # Keep the existing discovery projection.
+                    rates.append(rate)
                 prices.extend(energy_prices)
                 power_watts = fnum(connector.get("max_electric_power")) or 0.0
                 power_kw = round(power_watts / 1000, 1) if power_watts > 1000 else (power_watts or None)
                 if power_kw:
                     power_values.append(power_kw)
-                standard = str(connector.get("standard") or "").strip()
                 connectors.append(connector_ref(
-                    connector_label_from_token(standard) or standard or "Unknown connector",
+                    label,
                     count=1,
                     power_kw=power_kw,
                     status=status,
@@ -5729,8 +5735,11 @@ def parse_mapareve_public_pages(
             port_count=len(connectors) or None,
             source_artifact=source_artifact,
         )
-        if last_updated and len(parsed) > before_add:
-            parsed[-1]["sources"][0]["source_last_updated"] = last_updated
+        if len(parsed) > before_add:
+            if rates:
+                parsed[-1]["resolved_tariff"] = resolved_tariff(parsed[-1], rates=rates)
+            if last_updated:
+                parsed[-1]["sources"][0]["source_last_updated"] = last_updated
     if not parsed and rows:
         print(f"mapareve_public: 0 rows from {len(rows)} scanned rows (skipped: {dict(skipped)})")
     return parsed
