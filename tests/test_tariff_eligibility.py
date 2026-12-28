@@ -348,6 +348,29 @@ class CrossSourceSiteAccessLayerTests(unittest.TestCase):
         ev_only["parking_restrictions"] = ["EV_ONLY", "PLUGGED"]
         self.assertEqual(reference_prices(merge(parse(ev_only))), [.39])
 
+    def test_url_host_matching_rejects_arbitrary_substring_in_path_or_spoofed_host(self):
+        spoofed_osm = record(("Other directory", "https://example.test/openstreetmap.org/node/1"), .39)
+        spoofed_osm["sources"] = [{
+            "name": "Other directory",
+            "url": "https://example.test/openstreetmap.org/node/1",
+            "evidence": "Public site; access=private; operator=None",
+        }]
+        self.assertEqual(site_restrictions(spoofed_osm), {})
+        real_osm = copy.deepcopy(spoofed_osm)
+        real_osm["sources"][0]["url"] = "https://www.openstreetmap.org/node/1"
+        self.assertEqual(site_restrictions(real_osm), {"access": "private"})
+
+        spoofed_ocm = record(("Other directory", "https://evil-openchargemap.io.example/poi/1"), .39)
+        spoofed_ocm["sources"] = [{
+            "name": "Other directory",
+            "url": "https://evil-openchargemap.io.example/poi/1",
+            "evidence": "Usage: Privately Owned - Notice Required",
+        }]
+        self.assertEqual(site_restrictions(spoofed_ocm), {})
+        real_ocm = copy.deepcopy(spoofed_ocm)
+        real_ocm["sources"][0]["url"] = "https://map.openchargemap.io/?mode=details&id=1"
+        self.assertEqual(site_restrictions(real_ocm), {"ocm_usage_type": "Privately Owned - Notice Required"})
+
 
 class AdapterEvidenceTests(unittest.TestCase):
     def test_committed_catalogue_valencia_and_all_162_records_have_zero_false_positives(self):

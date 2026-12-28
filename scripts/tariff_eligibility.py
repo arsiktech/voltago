@@ -25,6 +25,7 @@ import copy
 import json
 import math
 import re
+import urllib.parse
 from collections import Counter
 from typing import Any, Iterable, Iterator, Literal, NotRequired, TypedDict
 
@@ -274,19 +275,29 @@ def _merge_dicts(*dicts: dict[str, Any]) -> dict[str, Any]:
     return dict(sorted(merged.items()))
 
 
+def _url_matches_hosts(url: Any, domains: tuple[str, ...]) -> bool:
+    if not url:
+        return False
+    try:
+        host = (urllib.parse.urlsplit(str(url)).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
 def _is_osm_name_or_url(name: Any, url: Any = "", evidence: Any = "") -> bool:
     name_cf = str(name or "").casefold()
-    url_cf = str(url or "").casefold()
     ev = str(evidence or "")
     return ("openstreetmap" in name_cf or name_cf == "osm"
-            or "openstreetmap.org" in url_cf or ev.startswith("OSM "))
+            or _url_matches_hosts(url, ("openstreetmap.org",))
+            or ev.startswith("OSM "))
 
 
 def _is_ocm_name_or_url(name: Any, url: Any = "", evidence: Any = "") -> bool:
     name_cf = str(name or "").casefold()
-    url_cf = str(url or "").casefold()
     ev = str(evidence or "")
-    return ("openchargemap" in name_cf or "openchargemap" in url_cf
+    return ("openchargemap" in name_cf
+            or _url_matches_hosts(url, ("openchargemap.io", "openchargemap.org"))
             or ev.startswith("OCM "))
 
 
