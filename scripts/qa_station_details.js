@@ -243,16 +243,163 @@ async function savedAcrossRegions(browser) {
   await quotaPage.locator('[data-station="qa:detail"] [data-save-charger]').tap();
   const storageWarning = quotaPage.getByText('Browser storage is unavailable. Changes to Saved may be lost on reload.', { exact: true });
   await storageWarning.waitFor();
+  await quotaPage.locator('[data-station="qa:detail"] [data-save-charger][aria-pressed="true"]').waitFor();
   assert.equal(await quotaPage.evaluate(() => localStorage.getItem('volta.savedChargers.signedIn')), null);
   await quotaPage.evaluate(() => { window.__quotaFail = false; });
   await quotaPage.locator('[data-station="qa:second"] [data-save-charger]').tap();
+  await quotaPage.locator('[data-station="qa:second"] [data-save-charger][aria-pressed="true"]').waitFor();
   await storageWarning.waitFor({ state: 'detached' });
   assert.equal(await quotaPage.evaluate(() => localStorage.getItem('volta.savedChargers.signedIn')), '1');
   await quotaPage.reload();
-  await quotaPage.getByRole('button', { name: 'Saved', exact: true }).tap();
   await quotaPage.locator('[data-station="qa:detail"]').waitFor();
+  await quotaPage.getByRole('button', { name: 'Saved', exact: true }).tap();
+  await quotaPage.getByRole('heading', { name: /2\s+saved/ }).waitFor();
   await quotaPage.locator('[data-station="qa:second"]').waitFor();
+  await quotaPage.locator('[data-station="qa:detail"]').waitFor();
   await quotaContext.close();
+}
+
+async function saved409PersistsAcrossCloseAnd503Reopen(browser) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true,
+    hasTouch: true, reducedMotion: 'reduce', serviceWorkers: 'block' });
+  const page = await context.newPage();
+  page.setDefaultTimeout(7500);
+  const inAreaFree = {
+    ...station, id: 'qa:in-free', name: 'Mainland Free', lat: 40.42, lon: -3.7,
+    price_min: 0, current_price_min: 0, is_free: true, is_cheap: true,
+    verification: { price_verified: true, location_verified: true },
+    connectors: [{ label: 'Type 2', count: 2, power_kw: 22 }],
+    pricing: [{ price: 0, currency: 'EUR', unit: 'kWh', valid_from: '08:00', valid_until: '20:00', is_free: true, is_currently_valid: true }],
+    price_window_status: { label: 'Free · 08:00–20:00', current_price_min: 0, is_free: true, is_currently_within_standard: true },
+    detail_snapshot: snapshot,
+  };
+  const outsideCheap = {
+    ...inAreaFree, id: 'qa:out-34', name: 'Palma 34', lat: 39.58, lon: 2.55,
+    price_min: 0.34, current_price_min: 0.34, is_free: false,
+    pricing: [{ price: 0.34, currency: 'EUR', unit: 'kWh', valid_from: '08:00', valid_until: '20:00', is_free: false, is_currently_valid: true }],
+    price_window_status: { label: '€0.34/kWh · 08:00–20:00', current_price_min: 0.34, is_free: false, is_currently_within_standard: true },
+  };
+  const recoveredIn = {
+    ...inAreaFree, price_min: 0.25, current_price_min: 0.25, is_free: false,
+    pricing: [{ price: 0.25, currency: 'EUR', unit: 'kWh', valid_from: '08:00', valid_until: '20:00', is_free: false, is_currently_valid: true }],
+    price_window_status: { label: '€0.25/kWh · 08:00–20:00', current_price_min: 0.25, is_free: false, is_currently_within_standard: true },
+    detail_snapshot: nextSnapshot,
+  };
+  const recoveredOut = {
+    ...outsideCheap, price_min: 0.29, current_price_min: 0.29,
+    pricing: [{ price: 0.29, currency: 'EUR', unit: 'kWh', valid_from: '08:00', valid_until: '20:00', is_free: false, is_currently_valid: true }],
+    price_window_status: { label: '€0.29/kWh · 08:00–20:00', current_price_min: 0.29, is_free: false, is_currently_within_standard: true },
+    detail_snapshot: nextSnapshot,
+  };
+  let detailMode = '409'; // '409' | '503' | 'recovered'
+  let overviewRecovered = false;
+  await context.addInitScript(() => {
+    localStorage.setItem('volta.savedChargers.signedIn', '1');
+    localStorage.setItem('volta.savedChargers', JSON.stringify([
+      { id: 'qa:in-free', name: 'Mainland Free', city: 'Madrid' },
+      { id: 'qa:out-34', name: 'Palma 34', city: 'Palma' },
+    ]));
+    localStorage.setItem('volta.vehicle.manual.v1', JSON.stringify({
+      id: 'manual', make: 'QA', model: 'Test EV', year: 2026,
+      batteryPercent: 50, rangeKm: 200, chargingState: 'not_charging', chargePowerKw: null,
+      batteryCapacityKwh: 60, usableEnergyKwh: 30, maxAcKw: 11, maxDcKw: 150,
+      connectors: ['CCS2', 'Type 2'], source: { provider: 'Manual', mode: 'manual' },
+      observedAt: new Date().toISOString(),
+    }));
+    localStorage.setItem('volta.vehicle.target.v1', '80');
+    Object.defineProperty(navigator, 'geolocation', { configurable: true, value: {
+      getCurrentPosition(_success, error) { error({ code: 1 }); },
+    } });
+  });
+  await installDeterministicBasemap(page);
+  await page.route('**/api/**', route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/chargers') {
+      const leads = overviewRecovered ? [recoveredIn, recoveredOut] : [inAreaFree, outsideCheap];
+      return route.fulfill({ json: { stations: [], leads, cache: { stale: false } } });
+    }
+    if (url.pathname === '/api/station') {
+      if (detailMode === '409') return route.fulfill({ status: 409, json: { error: 'snapshot_changed' } });
+      if (detailMode === '503') return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+      const id = url.searchParams.get('id');
+      assert.equal(url.searchParams.get('snapshot'), nextSnapshot);
+      const st = id === recoveredIn.id ? recoveredIn : recoveredOut;
+      return route.fulfill({ json: { snapshot: nextSnapshot, station: { ...st, source_details: { description: `Fresh ${st.name} details.` } } } });
+    }
+    return route.fulfill({ json: { chargers: {} } });
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const inCard = page.locator('[data-station="qa:in-free"]');
+  const outCard = page.locator('[data-station="qa:out-34"]');
+  await page.goto(baseUrl);
+  await button('Show full charger list').tap();
+  await button('Saved').tap();
+  await inCard.waitFor();
+  await outCard.getByText('Outside current search area', { exact: true }).waitFor();
+  assert.match(await inCard.innerText(), /Charging price\s+Free/);
+  assert.match(await outCard.innerText(), /Charging price\s+€0\.34/);
+
+  // Open Details on both -> HTTP 409 immediately invalidates the snapshot on BOTH cards (before clicking Refresh).
+  const inDetails = button('Source details for Mainland Free');
+  const outDetails = button('Source details for Palma 34');
+  await inDetails.tap();
+  await inCard.getByRole('button', { name: 'Refresh chargers', exact: true }).waitFor();
+  await outDetails.tap();
+  await outCard.getByRole('button', { name: 'Refresh chargers', exact: true }).waitFor();
+  for (const [card, label] of [[inCard, 'in-area'], [outCard, 'outside-area']]) {
+    const txt = await card.innerText();
+    assert.match(txt, /Charging price\s+Unknown/, `${label} card must suppress price immediately on 409`);
+    assert.doesNotMatch(txt, /Charging price\s+(?:Free|€0\.34)/, `${label} card must not advertise stale price on 409`);
+    assert.match(txt, /Price window unconfirmed:/, `${label} must mark window unconfirmed on 409`);
+    assert.match(txt, /Charging cost\s+Unknown/, `${label} must withhold EV cost on 409`);
+    assert.doesNotMatch(txt, /€0\.00/, `${label} must not estimate €0.00 on 409`);
+  }
+
+  // Close BOTH Details disclosures without clicking Refresh.
+  await inDetails.tap();
+  await inCard.getByRole('button', { name: 'Refresh chargers', exact: true }).waitFor({ state: 'detached' });
+  await outDetails.tap();
+  await outCard.getByRole('button', { name: 'Refresh chargers', exact: true }).waitFor({ state: 'detached' });
+
+  // Without refreshing, stale cards must NOT pass the Free filter.
+  const quickFree = page.getByRole('group', { name: 'Filters', exact: true }).getByRole('button', { name: 'Free', exact: true });
+  await quickFree.tap();
+  await page.getByText('No saved chargers match these filters.').waitFor();
+  assert.equal(await inCard.count(), 0, '409-invalidated in-area card must not pass Free filter');
+  assert.equal(await outCard.count(), 0, '409-invalidated outside-area card must not pass Free filter');
+  await quickFree.tap();
+  await inCard.waitFor();
+  await outCard.waitFor();
+
+  // Reopen BOTH Details while /api/station returns HTTP 503 -> must STILL fail closed (no Current price window / €0.00).
+  detailMode = '503';
+  await inDetails.tap();
+  await inCard.getByRole('button', { name: 'Retry details', exact: true }).waitFor();
+  await outDetails.tap();
+  await outCard.getByRole('button', { name: 'Retry details', exact: true }).waitFor();
+  for (const [card, label] of [[inCard, 'in-area'], [outCard, 'outside-area']]) {
+    const txt = await card.innerText();
+    assert.match(txt, /Charging price\s+Unknown/, `${label} must keep price Unknown on 503 reopen`);
+    assert.match(txt, /Price window unconfirmed:/, `${label} must keep window unconfirmed on 503 reopen`);
+    assert.doesNotMatch(txt, /Current price window:/, `${label} must not restore Current price window on 503 reopen`);
+    assert.match(txt, /Charging cost\s+Unknown/, `${label} must keep EV cost Unknown on 503 reopen`);
+    assert.doesNotMatch(txt, /€0\.00/, `${label} must not restore €0.00 on 503 reopen`);
+  }
+
+  // Healthy HTTP 200 refresh with rotated snapshot recovers both cards cleanly.
+  overviewRecovered = true;
+  detailMode = 'recovered';
+  await button('Refresh known charger leads').tap();
+  await inCard.getByText('Fresh Mainland Free details.').waitFor();
+  await outCard.getByText('Fresh Palma 34 details.').waitFor();
+  await inCard.getByText('Unknown', { exact: true }).waitFor({ state: 'detached' });
+  await outCard.getByText('Unknown', { exact: true }).waitFor({ state: 'detached' });
+  assert.match(await inCard.innerText(), /Charging price\s+€0\.25/);
+  assert.match(await inCard.innerText(), /Current price window: €0\.25\/kWh · 08:00–20:00/);
+  assert.match(await inCard.innerText(), /≈ €5\.00/);
+  assert.match(await outCard.innerText(), /Charging price\s+€0\.29/);
+  assert.match(await outCard.innerText(), /≈ €5\.80/);
+  await context.close();
 }
 
 (async () => {
@@ -346,6 +493,7 @@ async function savedAcrossRegions(browser) {
     await blockedPage.getByRole('link', { name: `Open ${station.name} in Maps` }).waitFor();
     await blocked.close();
     await savedAcrossRegions(browser);
-    console.log(JSON.stringify({ ok: true, deferred: true, loading: true, retry: true, snapshotRefresh: true, offline: true, chunkFailureKeepsCard: true, savedAcrossRegions: true }));
+    await saved409PersistsAcrossCloseAnd503Reopen(browser);
+    console.log(JSON.stringify({ ok: true, deferred: true, loading: true, retry: true, snapshotRefresh: true, offline: true, chunkFailureKeepsCard: true, savedAcrossRegions: true, saved409Persists: true }));
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

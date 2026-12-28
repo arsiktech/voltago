@@ -1,5 +1,5 @@
 import type { Filters, Station } from '../types'
-import { DEFAULT_FILTERS, FILTER_LABELS } from './format'
+import { DEFAULT_FILTERS, FILTER_LABELS, isMapLocationVerified, passesFilters } from './format'
 
 const VIEW_KEY = 'volta.finderView'
 
@@ -40,4 +40,34 @@ export function discoveryRows(inventory: Station[], current: Station[]): Station
   const rows = new Map(inventory.filter(st => st.lead === true).map(st => [st.id, st]))
   for (const st of current) rows.set(st.id, st)
   return [...rows.values()]
+}
+
+/** Map pins follow the same active search-area, freshness, and price-cap rules as the list. */
+export function filterMapRows(args: {
+  inventory: readonly Station[]
+  current: readonly Station[]
+  inventoryStale: boolean
+  currentStale: boolean
+  isSnapshotStale: (st: Station) => boolean
+  inArea: (st: Station) => boolean
+  filters: Filters
+  showSaved: boolean
+  signedIn: boolean
+  savedIds: ReadonlySet<string>
+}): Station[] {
+  const {
+    inventory, current, inventoryStale, currentStale, isSnapshotStale,
+    inArea, filters, showSaved, signedIn, savedIds,
+  } = args
+  const freshInventory = inventory.map(row =>
+    inventoryStale || isSnapshotStale(row) ? { ...row, cache_stale: true } : row)
+  const freshCurrent = current.map(row =>
+    currentStale || isSnapshotStale(row) ? { ...row, cache_stale: true } : row)
+  return discoveryRows(freshInventory, freshCurrent).filter(st =>
+    (!showSaved || (signedIn && savedIds.has(st.id))) &&
+    inArea(st) &&
+    passesFilters(st, filters, '') &&
+    !(st.cache_stale && filters.maxPrice !== null && (showSaved || currentStale || inventoryStale || isSnapshotStale(st))) &&
+    isMapLocationVerified(st),
+  )
 }

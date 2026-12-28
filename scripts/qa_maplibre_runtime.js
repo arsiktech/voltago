@@ -505,6 +505,248 @@ async function regionalOverviewCoverage(browser) {
   await context.close();
 }
 
+async function savedMapFreshnessAndCityBoundary(browser, mapChunk) {
+  const snap1 = "a".repeat(64);
+  const snap2 = "b".repeat(64);
+  // P1-2: Selected in-area Saved card -> popup + Details -> 409 -> 503 refresh failure ->
+  // uncapped map drops station-price & updates popup to Unknown/unconfirmed; under Free cap
+  // map drops station-dot, station-price, and popup to match "0 of 2 saved"; HTTP 200 recovers.
+  {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce", serviceWorkers: "block" });
+    const page = await context.newPage();
+    record(page, "saved-map-freshness");
+    const inAreaFree = {
+      ...leads[0], id: "map-saved-free", name: "Map Saved Free", lat: 40.4168, lon: -3.7038,
+      price_min: 0, current_price_min: 0, is_free: true, detail_snapshot: snap1,
+      pricing: [{ price: 0, currency: "EUR", unit: "kWh", valid_from: "08:00", valid_until: "20:00", is_free: true, is_currently_valid: true }],
+      price_window_status: { label: "Free · 08:00–20:00", current_price_min: 0, is_free: true, is_currently_within_standard: true },
+    };
+    const inAreaCheap = {
+      ...inAreaFree, id: "map-saved-34", name: "Map Saved 34", lat: 40.422, lon: -3.698,
+      price_min: 0.34, current_price_min: 0.34, is_free: false,
+      pricing: [{ price: 0.34, currency: "EUR", unit: "kWh", valid_from: "08:00", valid_until: "20:00", is_free: false, is_currently_valid: true }],
+      price_window_status: { label: "€0.34/kWh · 08:00–20:00", current_price_min: 0.34, is_free: false, is_currently_within_standard: true },
+    };
+    const recoveredFree = {
+      ...inAreaFree, price_min: 0.2, current_price_min: 0.2, is_free: false, detail_snapshot: snap2,
+      pricing: [{ price: 0.2, currency: "EUR", unit: "kWh", valid_from: "08:00", valid_until: "20:00", is_free: false, is_currently_valid: true }],
+      price_window_status: { label: "€0.20/kWh · 08:00–20:00", current_price_min: 0.2, is_free: false, is_currently_within_standard: true },
+    };
+    const recoveredCheap = { ...inAreaCheap, detail_snapshot: snap2 };
+    let releaseInitial;
+    const ready = new Promise(resolve => { releaseInitial = resolve; });
+    let phase = "initial"; // 'initial' | '503' | 'recovered'
+    let fail503Count = 0;
+    await page.addInitScript(() => {
+      localStorage.setItem("volta-theme", "light");
+      localStorage.setItem("volta.savedChargers.signedIn", "1");
+      localStorage.setItem("volta.savedChargers", JSON.stringify([
+        { id: "map-saved-free", name: "Map Saved Free", city: "Madrid" },
+        { id: "map-saved-34", name: "Map Saved 34", city: "Madrid" },
+      ]));
+      Object.defineProperty(navigator, "geolocation", { configurable: true, value: {
+        getCurrentPosition(_ok, err) { err({ code: 1 }); },
+      } });
+    });
+    await page.route("**/*", async route => {
+      const url = new URL(route.request().url());
+      if (url.hostname === "tiles.openfreemap.org") {
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(style) });
+      }
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === "/api/chargers") {
+        await ready;
+        if (phase === "503") {
+          fail503Count += 1;
+          return route.fulfill({ status: 503, json: { error: "unavailable" } });
+        }
+        const rows = phase === "recovered" ? [recoveredFree, recoveredCheap] : [inAreaFree, inAreaCheap];
+        return route.fulfill({ json: { stations: [], leads: rows, cache: { stale: false }, meta: { mode: "overview" } } });
+      }
+      if (url.pathname === "/api/station") {
+        if (phase !== "recovered") return route.fulfill({ status: 409, json: { error: "snapshot_changed" } });
+        return route.fulfill({ json: { snapshot: snap2, station: { ...recoveredFree, source_details: { description: "Fresh map details." } } } });
+      }
+      return route.continue();
+    });
+    await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded", timeout: TIMEOUT });
+    await captureMap(page, mapChunk);
+    releaseInitial();
+    await page.locator('[data-station="map-saved-free"]').waitFor({ timeout: TIMEOUT });
+    await page.getByRole("button", { name: "Saved", exact: true }).click();
+    const card = page.locator('[data-station="map-saved-free"]');
+    await card.locator('article [role="button"]').click();
+    await page.locator(".volta-popup").waitFor({ timeout: TIMEOUT });
+    await page.waitForFunction(() => {
+      const map = window.__qaMap;
+      if (!map?.isStyleLoaded() || !map.getLayer("station-price")) return false;
+      return map.queryRenderedFeatures({ layers: ["station-price"] }).some(f => f.properties.id === "map-saved-free")
+        && document.querySelector(".volta-popup")?.textContent?.includes("Current price window:");
+    }, null, { timeout: TIMEOUT });
+
+    // Trigger 409 then fail both overview refresh attempts with 503.
+    phase = "503";
+    await card.getByRole("button", { name: "Source details for Map Saved Free", exact: true }).click();
+    await card.getByRole("button", { name: "Refresh chargers", exact: true }).waitFor({ timeout: TIMEOUT });
+    await card.getByRole("button", { name: "Refresh chargers", exact: true }).click();
+    await page.getByRole("button", { name: "Retry refresh", exact: true }).waitFor({ timeout: TIMEOUT });
+    assert(fail503Count >= 2, `Expected both overview attempts to fail with 503, got ${fail503Count}`);
+
+    // Uncapped: map must strip stale station-price and popup must show Unknown + Price window unconfirmed.
+    await page.waitForFunction(() => {
+      const map = window.__qaMap;
+      const prices = map?.isStyleLoaded() && map.getLayer("station-price")
+        ? map.queryRenderedFeatures({ layers: ["station-price"] }) : [];
+      const popup = document.querySelector(".volta-popup")?.textContent || "";
+      return prices.length === 0
+        && popup.includes("Unknown")
+        && popup.includes("Price window unconfirmed:")
+        && !popup.includes("Current price window:")
+        && !/Charging price\s*Free|Source price\s*Free/.test(popup);
+    }, null, { timeout: TIMEOUT });
+
+    // Under Free filter: list shows 0 of 2 saved, map renders 0 dots & 0 prices, and popup closes.
+    const quickFree = page.getByRole("group", { name: "Filters", exact: true }).getByRole("button", { name: "Free", exact: true });
+    await quickFree.click();
+    await page.getByText("No saved chargers match these filters.").waitFor({ timeout: TIMEOUT });
+    await page.waitForFunction(() => {
+      const map = window.__qaMap;
+      const dots = map?.isStyleLoaded() && map.getLayer("station-dot")
+        ? map.queryRenderedFeatures({ layers: ["station-dot"] }) : [];
+      const prices = map?.isStyleLoaded() && map.getLayer("station-price")
+        ? map.queryRenderedFeatures({ layers: ["station-price"] }) : [];
+      return dots.length === 0 && prices.length === 0 && !document.querySelector(".volta-popup");
+    }, null, { timeout: TIMEOUT });
+
+    // Clear Free filter and recover with HTTP 200 -> map pin, €0.20 price pill, and popup recover cleanly.
+    await quickFree.click();
+    await card.waitFor({ timeout: TIMEOUT });
+    await page.waitForFunction(() => {
+      const btn = [...document.querySelectorAll("button")].find(el => el.textContent?.trim() === "Retry refresh");
+      return Boolean(btn && !btn.disabled);
+    }, null, { timeout: TIMEOUT });
+    phase = "recovered";
+    await page.getByRole("button", { name: "Retry refresh", exact: true }).click();
+    await page.waitForFunction(() => {
+      const map = window.__qaMap;
+      if (!map?.isStyleLoaded() || !map.getLayer("station-price")) return false;
+      return map.queryRenderedFeatures({ layers: ["station-price"] }).some(f => f.properties.id === "map-saved-free" && Number(f.properties.priceVal) === 0.2);
+    }, null, { timeout: TIMEOUT });
+    await card.locator('article [role="button"]').click();
+    await page.waitForFunction(() => {
+      const popup = document.querySelector(".volta-popup")?.textContent || "";
+      return popup.includes("€0.20") && popup.includes("Current price window: €0.20/kWh");
+    }, null, { timeout: TIMEOUT });
+    checks.push({ name: "saved map pins and popups fail closed on 409/503 and recover on 200", ok: true });
+    await context.close();
+  }
+
+  // P1-3: Narrowing an overlapping live city search from east=2.30 to east=2.25 while delaying
+  // new responses must immediately drop the outside-area charger at 41.38,2.27 from MapLibre features.
+  {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce", serviceWorkers: "block" });
+    const page = await context.newPage();
+    record(page, "overlapping-city-boundary");
+    const eastLive = {
+      ...leads[0], id: "map-bcn-east", name: "Barcelona East Live", city: "Barcelona",
+      lat: 41.38, lon: 2.27, lead: false, available: 2, total_evse: 2, status: "AVAILABLE",
+      price_min: 0.29, current_price_min: 0.29, is_free: false,
+      connector_summary: { available: 2, total: 2, max_power_kw: 50 },
+      verification: { location_verified: true, price_verified: true, live_verified: true, level: "live" },
+      decision: { level: "go", label: "Go now", reason: "Two bays open" },
+    };
+    let releaseInitial;
+    const initialReady = new Promise(resolve => { releaseInitial = resolve; });
+    let holdNarrow = false;
+    let releaseNarrow;
+    const narrowHeld = new Promise(resolve => { releaseNarrow = resolve; });
+    await page.addInitScript(() => {
+      localStorage.setItem("volta-theme", "light");
+      localStorage.setItem("volta.savedChargers.signedIn", "1");
+      localStorage.setItem("volta.savedChargers", JSON.stringify([
+        { id: "map-bcn-east", name: "Barcelona East Live", city: "Barcelona" },
+      ]));
+      Object.defineProperty(navigator, "geolocation", { configurable: true, value: {
+        getCurrentPosition(_ok, err) { err({ code: 1 }); },
+      } });
+    });
+    await page.route("**/*", async route => {
+      const url = new URL(route.request().url());
+      if (url.hostname === "tiles.openfreemap.org") {
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(style) });
+      }
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === "/api/geocode") {
+        const q = (url.searchParams.get("q") || "").toLowerCase();
+        if (q.includes("narrow")) {
+          return route.fulfill({ json: { results: [{
+            name: "Barcelona Narrow", label: "Barcelona Narrow, Spain", lat: 41.38, lon: 2.15,
+            bbox: { latitude_sw: 41.3, latitude_ne: 41.5, longitude_sw: 2.05, longitude_ne: 2.25 },
+          }] } });
+        }
+        return route.fulfill({ json: { results: [{
+          name: "Barcelona Wide", label: "Barcelona Wide, Spain", lat: 41.38, lon: 2.18,
+          bbox: { latitude_sw: 41.3, latitude_ne: 41.5, longitude_sw: 2.05, longitude_ne: 2.30 },
+        }] } });
+      }
+      if (url.pathname === "/api/chargers") {
+        await initialReady;
+        const bbox = url.searchParams.get("bbox") || "";
+        if (holdNarrow && bbox.endsWith(",2.25")) {
+          await narrowHeld;
+          return route.fulfill({ json: { stations: [], leads: [], cache: { stale: false } } });
+        }
+        const isLive = url.searchParams.get("overview") !== "true";
+        return route.fulfill({ json: isLive
+          ? { stations: [eastLive], leads: [], cache: { stale: false, fresh_live_authority: true } }
+          : { stations: [], leads: [{ ...eastLive, lead: true }], cache: { stale: false } } });
+      }
+      return route.continue();
+    });
+    await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded", timeout: TIMEOUT });
+    await captureMap(page, mapChunk);
+    releaseInitial();
+    const search = page.getByRole("combobox");
+    await search.fill("Barcelona Wide");
+    await page.getByRole("option").first().waitFor({ timeout: TIMEOUT });
+    await search.press("ArrowDown");
+    await search.press("Enter");
+    await page.getByRole("button", { name: "Saved", exact: true }).click();
+    await page.waitForFunction(() => {
+      const map = window.__qaMap;
+      if (!map?.isStyleLoaded() || !map.getLayer("station-dot")) return false;
+      const dots = map.queryRenderedFeatures({ layers: ["station-dot"] });
+      return dots.some(f => f.properties.id === "map-bcn-east" && f.properties.level === "go" && f.properties.lead === 0);
+    }, null, { timeout: TIMEOUT });
+
+    // Narrow eastern bound to 2.25 and delay responses: card turns Outside/Unknown/Not live AND map drops the Go pin.
+    holdNarrow = true;
+    await search.fill("Barcelona Narrow");
+    await page.getByRole("option").first().waitFor({ timeout: TIMEOUT });
+    await search.press("ArrowDown");
+    await search.press("Enter");
+    const eastCard = page.locator('[data-station="map-bcn-east"]');
+    await eastCard.getByText("Outside current search area", { exact: true }).waitFor({ timeout: TIMEOUT });
+    const cardText = await eastCard.innerText();
+    assert(cardText.includes("Unknown") && cardText.includes("Not live"), `Expected Unknown and Not live on outside-area card, got: ${cardText}`);
+    await page.waitForFunction(() => {
+      const map = window.__qaMap;
+      if (!map?.isStyleLoaded()) return false;
+      const layers = ["station-dot", "station-price"].filter(id => Boolean(map.getLayer(id)));
+      return !map.queryRenderedFeatures({ layers }).some(f => f.properties.id === "map-bcn-east");
+    }, null, { timeout: TIMEOUT });
+    await setFilter(page, "Open now", true);
+    await page.waitForFunction(() => {
+      const map = window.__qaMap;
+      const layers = ["station-dot", "station-price"].filter(id => Boolean(map.getLayer(id)));
+      return !map.queryRenderedFeatures({ layers }).some(f => f.properties.id === "map-bcn-east");
+    }, null, { timeout: TIMEOUT });
+    releaseNarrow();
+    checks.push({ name: "overlapping narrowed city search drops outside-area live Go pins immediately", ok: true });
+    await context.close();
+  }
+}
+
 async function main() {
   const browser = await chromium.launch({ headless: true, ...(chromePath ? { executablePath: chromePath } : {}) });
   let mapVersion;
@@ -522,10 +764,15 @@ async function main() {
     await pendingThemeRecovery(browser, `/${mapChunk}`);
     await unsupportedMap(browser);
     await regionalOverviewCoverage(browser);
+    await savedMapFreshnessAndCityBoundary(browser, `/${mapChunk}`);
     // Chromium reports synchronous GPU readback as this exact native performance
     // diagnostic on some CI renderers. Keep it in the receipt; app/style warnings,
     // other GPU diagnostics and every rendering assertion remain fatal.
-    const unexpected = unexpectedBrowserErrors(logs.filter((line) => !isChromiumReadPixelsDiagnostic(line)), { includeWarnings: true, allowServiceWorkerRegistrationBlocked: true });
+    const unexpected = unexpectedBrowserErrors(
+      logs.filter((line) => !isChromiumReadPixelsDiagnostic(line)
+        && !/^error: \[saved-map-freshness\] Failed to load resource: the server responded with a status of (?:409|503)\b/.test(line)),
+      { includeWarnings: true, allowServiceWorkerRegistrationBlocked: true },
+    );
     assert(unexpected.length === 0, `Unexpected browser errors: ${unexpected.join(" | ")}`);
     assert(externalRequests.length === 0, `Fixture attempted external requests: ${externalRequests.join(" | ")}`);
   } catch (error) {

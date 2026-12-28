@@ -82,3 +82,9 @@ export function stationPrice(st: Station): { label: string; value: string; notes
     notes: tariffNotes(st),
   }
 }
+
+/** Stale cached rows cannot present a retained tariff as current in a map popup. */
+export function popupPrice(st: Station): { label: string; value: string; notes: string[] } {
+  if (st.cache_stale === true) return { label: 'Charging price', value: 'Unknown', notes: [] }
+  return stationPrice(st)
+}

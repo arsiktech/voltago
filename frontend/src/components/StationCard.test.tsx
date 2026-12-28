@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import type { Station } from '../types'
-import { cardCautions, mapPinPreview, stationPrice } from '../lib/stationPresentation'
+import { cardCautions, mapPinPreview, popupPrice, stationPrice } from '../lib/stationPresentation'
 import { DEFAULT_FILTERS, hasVerifiedPrice, isRouteReady, passesFilters } from '../lib/format'
 import { StationCard } from './StationCard'
 import StationDetails from './StationDetails'
@@ -195,5 +195,16 @@ describe('map popup prices', () => {
   ])('keeps verified and missing prices explicit (%s)', (price_min, value) => {
     expect(stationPrice(row({ price_min, verification: { price_verified: true } })))
       .toEqual({ label: 'Charging price', value, notes: [] })
+  })
+
+  it('withholds stale Free and numeric tariffs in map popups when cache_stale is set', () => {
+    for (const overrides of [
+      { price_min: 0, is_free: true, pricing: [], verification: { price_verified: true }, cache_stale: true },
+      { price_min: 0.34, pricing: [], verification: { price_verified: true }, cache_stale: true },
+    ]) {
+      expect(popupPrice(row(overrides))).toEqual({ label: 'Charging price', value: 'Unknown', notes: [] })
+    }
+    expect(popupPrice(row({ price_min: 0, is_free: true, pricing: [], verification: { price_verified: true } })))
+      .toEqual({ label: 'Charging price', value: 'Free', notes: [] })
   })
 })
