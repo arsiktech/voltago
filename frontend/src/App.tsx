@@ -551,28 +551,32 @@ export default function App() {
     [effectiveData, origin, overview],
   )
 
+  // The Mainland rectangle overlaps Mallorca. Apply the same exclusions to
+  // pins and cards until a gesture hands scope back to the literal viewport.
+  const regionBounds = overview && region ? committedBbox : null
+  const inRegion = useCallback((st: Station) => {
+    if (!regionBounds) return true
+    if (region === 'Mainland' && typeof st.lat === 'number' && typeof st.lon === 'number' && inViewport(st, REGIONS[2].bbox)) return false
+    return inViewport(st, regionBounds)
+  }, [regionBounds, region])
+
   // Shared chip-filtered rows. The list can still show weaker leads with honest labels;
   // the map gets a stricter verified-location subset below so a pin never implies a
   // directory/community coordinate is exact.
   const filteredRows = useMemo(
-    () => allRows.filter((st) => passesFilters(st, filters, '')),
-    [allRows, filters],
+    () => allRows.filter((st) => inRegion(st) && passesFilters(st, filters, '')),
+    [allRows, filters, inRegion],
   )
   const mapRows = useMemo(() => discoveryRows(inventory.data?.leads || [], allRows)
-    .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && passesFilters(st, filters, '') && isMapLocationVerified(st)),
-    [inventory.data, allRows, filters, showSaved, signedIn, savedIds])
+    .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && inRegion(st) && passesFilters(st, filters, '') && isMapLocationVerified(st)),
+    [inventory.data, allRows, filters, showSaved, signedIn, savedIds, inRegion])
   // Region shortcuts and location searches own their bounds independently of the map.
   // Intentional map exploration clears an overview region to follow the visible bounds;
   // camera-only changes (selection/resize) must not silently alter the chosen search area.
   const listScopeBbox = overview ? (committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox) : committedBbox
-  // The mainland camera rectangle overlaps Mallorca. Keep island inventory in its
-  // own region when the shortcut owns scope; manually explored map bounds stay literal.
-  const excludeBalearics = overview && committedBbox != null && region === 'Mainland'
   const listRows = useMemo(
-    () => filteredRows.filter((st) => inViewport(st, listScopeBbox) && !(
-      excludeBalearics && typeof st.lat === 'number' && typeof st.lon === 'number' && inViewport(st, REGIONS[2].bbox)
-    )),
-    [filteredRows, listScopeBbox, excludeBalearics],
+    () => regionBounds ? filteredRows : filteredRows.filter(st => inViewport(st, listScopeBbox)),
+    [filteredRows, listScopeBbox, regionBounds],
   )
   const routeReadyRows = useMemo(() => listRows.filter(row => isRouteReady(row) &&
     (!showSaved || (signedIn && savedIds.has(row.id)))), [listRows, showSaved, signedIn, savedIds])
@@ -587,16 +591,25 @@ export default function App() {
     [listRows, selectedRow],
   )
   const savedInResults = useMemo(
-    () => showSaved && signedIn ? savedResults(filteredRows, saved, newestFirst) : [],
-    [showSaved, signedIn, filteredRows, saved, newestFirst],
+    () => showSaved && signedIn ? savedResults(panelRows, saved, newestFirst) : [],
+    [showSaved, signedIn, panelRows, saved, newestFirst],
   )
-  const savedMissing = useMemo(() => {
-    if (!showSaved || !signedIn) return []
-    const ids = new Set(allRows.map(station => station.id))
-    return saved.filter(item => !ids.has(item.id))
-  }, [showSaved, signedIn, allRows, saved])
+  const { savedMissing, listingIds } = useMemo(() => {
+    if (!showSaved || !signedIn) return { savedMissing: [], listingIds: [] }
+    const known = new Map(allRows.map(station => [station.id, station]))
+    const listingIds: string[] = []
+    const savedMissing = saved.filter(item => {
+      if (item.id === selectedRow?.id) return false
+      const station = known.get(item.id)
+      // Out-of-area saves stay removable without sending extra IDs to the service.
+      if (station) return !inRegion(station) || !inViewport(station, listScopeBbox)
+      listingIds.push(item.id)
+      return true
+    })
+    return { savedMissing, listingIds }
+  }, [showSaved, signedIn, allRows, saved, selectedRow, inRegion, listScopeBbox])
   const visibleSavedCount = savedInResults.length + savedMissing.length
-  const savedListing = useQuery(chargerListingQueryOptions(savedMissing.map((item) => item.id)))
+  const savedListing = useQuery(chargerListingQueryOptions(listingIds))
   // Clear before committing the panel/map; retaining an invalid ID would revive
   // an old selection if a filter or later response makes that station reappear.
   if (selectedId && !selectedRow && !(showSaved ? savedInResults : listRows).some(row => row.id === selectedId)) {
