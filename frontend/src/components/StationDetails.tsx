@@ -47,9 +47,12 @@ function DeferredEvidence({ st, snapshot }: { st: Station; snapshot: string }) {
   const query = useQuery(stationDetailsQueryOptions(st.id, snapshot))
   const changed = query.error instanceof TransportError && query.error.status === 409
   const waiting = query.isPending || query.isFetching
+  const summary = changed ? { ...st, cache_stale: true } : st
   // A failed/paused refresh must not turn cached evidence into a fresh claim.
   if (query.isPaused || query.isError || waiting) {
     return <>
+      <StationConditions st={summary} />
+      <VehicleEstimate st={summary} />
       <div role="status" className="mt-3 space-y-2 text-sm text-muted">
         <p>{query.isPaused ? 'Full source details are unavailable offline. Saved source links remain below.'
           : changed ? 'The catalogue has changed. Refresh chargers to load current source details.'
@@ -66,12 +69,16 @@ function DeferredEvidence({ st, snapshot }: { st: Station; snapshot: string }) {
       <SourceProvenance st={st} />
     </>
   }
-  return <Evidence st={{ ...query.data, price_evidence: query.data.price_evidence ?? st.price_evidence }} />
+  return <>
+    <StationConditions st={st} />
+    <VehicleEstimate st={st} />
+    <Evidence st={{ ...query.data, price_evidence: query.data.price_evidence ?? st.price_evidence }} />
+  </>
 }
 
 /** Only mounted by an open disclosure. Directory detail never replaces the card/live row. */
 export default function StationDetails({ st }: { st: Station }) {
-  return <><StationConditions st={st} /><VehicleEstimate st={st} />{st.detail_snapshot
+  return st.detail_snapshot
     ? <DeferredEvidence key={`${st.id}:${st.detail_snapshot}`} st={st} snapshot={st.detail_snapshot} />
-    : <Evidence st={st} />}</>
+    : <><StationConditions st={st} /><VehicleEstimate st={st} /><Evidence st={st} /></>
 }

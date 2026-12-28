@@ -80,6 +80,27 @@ describe('compact station cards', () => {
     expect(markup).not.toContain('>Free<')
   })
 
+  it('keeps the Maps and Details actions but withholds a stale saved rate and selection border outside the area', () => {
+    const st = row({ pricing: [], price_min: 0.47, cache_stale: true, verification: { price_verified: true } })
+    const markup = renderToStaticMarkup(<StationCard st={st} selected outsideArea signedIn saved onSave={() => {}} />)
+    expect(markup).toContain('Outside current search area')
+    expect(markup).toContain('Unknown')
+    expect(markup).not.toContain('€0.47')
+    expect(markup).toContain('Open Example charger in Maps')
+    expect(markup).toContain('Source details for Example charger')
+    expect(markup).toContain('Remove Example charger')
+    expect(markup).not.toContain('role="button"')
+    expect(markup).not.toContain('aria-current="true"')
+    expect(markup).not.toContain('border-color:var(--brand)')
+  })
+
+  it('withholds a stale Free label for a retained saved card after refresh failure', () => {
+    const st = row({ pricing: [], price_min: 0, is_free: true, cache_stale: true, verification: { price_verified: true } })
+    const markup = renderToStaticMarkup(<StationCard st={st} savedView signedIn saved onSave={() => {}} />)
+    expect(markup).toContain('Unknown')
+    expect(markup).not.toContain('>Free<')
+  })
+
   it('uses the same source tariff on the list card and popup, with a named exact charger action', () => {
     const station = row({ price_min: null, verification: { price_verified: false },
       source_url: 'https://canariasterecarga.com/es/mapa/',

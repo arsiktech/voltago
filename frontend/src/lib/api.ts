@@ -1,6 +1,7 @@
 import { keepPreviousData, queryOptions, useQuery } from '@tanstack/react-query'
 import type { Bbox, ChargersResponse, Coords, Filters, GeocodeResult, Station } from '../types'
 import type { ChargerListing } from './savedChargers'
+import { validCoordinates } from './geo'
 
 const PUBLIC_TRANSPORT_ERROR =
   'Live data is temporarily unavailable. Check your connection and try again.'
@@ -170,6 +171,43 @@ export function stationDetailsQueryOptions(id: string, snapshot: string) {
 }
 
 const CHARGER_LISTING_BATCH = 25
+
+/** Static catalogue only. Only send missing canonical IDs, never the active location. */
+export function savedCatalogueQueryOptions(ids: string[]) {
+  const canonical = [...new Set(ids.filter(id => /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(id)))]
+  return queryOptions({
+    // A 409 on deferred evidence invalidates the charger summaries, including these.
+    queryKey: ['chargers', 'saved', canonical],
+    queryFn: async ({ signal }) => {
+      const batches: string[][] = []
+      for (let at = 0; at < canonical.length; at += CHARGER_LISTING_BATCH) {
+        batches.push(canonical.slice(at, at + CHARGER_LISTING_BATCH))
+      }
+      const pages = await Promise.all(batches.map(async (batch) => {
+        const params = new URLSearchParams({ ids: batch.join(',') })
+        const result = await getJSON<ChargersResponse & { snapshot: string }>(`/api/saved-chargers?${params}`, 15000, signal)
+        if (!Array.isArray(result?.stations) || typeof result.snapshot !== 'string' || !result.snapshot) {
+          throw new TransportError('invalid-response')
+        }
+        const expected = new Set(batch)
+        const page: Station[] = []
+        for (const station of result.stations) {
+          if (!expected.delete(station?.id) || !validCoordinates(station) || station.detail_snapshot !== result.snapshot) {
+            throw new TransportError('invalid-response')
+          }
+          const stale = Boolean(station.cache_stale || result.cache?.stale || result.cache?.offline || result.meta?.offline === true)
+          page.push({ ...station, lead: true, cache_stale: stale })
+        }
+        return page
+      }))
+      return pages.flat()
+    },
+    enabled: canonical.length > 0,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  })
+}
 
 /** Listing records for saved chargers absent from the results, keyed by charger ID. */
 export function chargerListingQueryOptions(ids: string[]) {

@@ -30,6 +30,8 @@ const current = {
 };
 const unknown = { ...station, id: "audit-unknown", name: "UITest unknown price", price_min: null, detail_snapshot: "unavailable", lat: 41.381 };
 const outage = { ...station, id: "audit-outage", name: "UITest outage", status: "OUT_OF_SERVICE", lat: 41.382 };
+const island = { ...current, id: "island", name: "UITest island", lat: 39.58, lon: 2.55,
+  price_min: 0.47, current_price_min: 0.47, pricing: [], price_window_status: null };
 const place = (name) => name === "Paris"
   ? { name, label: "Paris, France", lat: 48.85, lon: 2.35, bbox: { latitude_sw: 48.8, latitude_ne: 48.9, longitude_sw: 2.3, longitude_ne: 2.4 } }
   : { name: "Barcelona", label: "Barcelona, Spain", lat: 41.38, lon: 2.18, bbox: { latitude_sw: 41.3, latitude_ne: 41.5, longitude_sw: 2.05, longitude_ne: 2.25 } };
@@ -60,7 +62,7 @@ async function run(browser, width, theme) {
   await page.route("**/api/**", route => {
     const url = new URL(route.request().url());
     const payload = url.pathname === "/api/chargers"
-      ? { stations: [], leads: [station, unknown, outage, current], cache: { stale: false }, meta: { truncated: true, coverage: { mode: "directory" } } }
+      ? { stations: [], leads: [station, unknown, outage, current, island], cache: { stale: false }, meta: { truncated: true, coverage: { mode: "directory" } } }
       : url.pathname === "/api/geocode" ? { results: [place(url.searchParams.get("q"))] }
       : {};
     return url.pathname === "/api/station" ? route.abort("failed") : route.fulfill({ json: payload });
@@ -77,6 +79,15 @@ async function run(browser, width, theme) {
     touch: navigator.maxTouchPoints, coarse: matchMedia("(pointer:coarse)").matches, hidden: document.hidden,
   }));
   assert(!arrival.hidden);
+  const islandCard = page.locator('[data-station="island"]');
+  assert.equal(await islandCard.count(), 0);
+  assert(!(await page.evaluate(() => window.pinText.includes("€0.47"))), "Mainland cannot paint a Balearic rate");
+  await page.getByRole("button", { name: "Balearic Islands" }).click();
+  await islandCard.waitFor();
+  await page.waitForFunction(() => window.pinText.includes("€0.47"));
+  await page.getByRole("button", { name: "Mainland" }).click();
+  await card.waitFor();
+  await islandCard.waitFor({ state: "detached" });
   if (mobile) {
     assert(arrival.touch > 0 && arrival.coarse);
     assert(arrival.top > 480 && arrival.top < 500);

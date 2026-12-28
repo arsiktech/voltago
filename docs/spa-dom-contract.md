@@ -168,11 +168,22 @@ using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
 ## Saved
 
 - `Sign in to save <station>` stores a browser-local choice. Storage failure
-  displays a warning. A filtered total shows how many of the saves remain.
+  displays a warning and clears it once a subsequent save persists both the list
+  and browser sign-in flag. A filtered total shows how many of the saves remain.
 - Multiple saved results offer `Sort saved chargers`. Recently saved is the
   default. Finder order follows the filtered list, with nearer results first
   within each nearby evidence tier.
-  This changes presentation only. The stored order and listing query stay independent.
+  This changes presentation only. The stored order stays independent.
+- A saved charger outside the selected area keeps its card, Maps, Details and
+  Remove actions. `Outside current search area` identifies it. It cannot grant
+  live status, change the finder, create a map pin, keep card selection, or
+  become the closest route. Active filters still apply. The card uses the
+  existing summary when present. Only missing IDs go to `/api/saved-chargers` in
+  batches of up to 25, with no coordinates. When a snapshot rotation (`409`) or
+  refresh failure (`503`) leaves only retained data, saved rows fail closed as
+  `cache_stale: true` (suppressing stale `Free`/price labels, price-filter
+  matches, current-window claims, and charging-cost estimates) until a fresh
+  refresh succeeds. Missing catalogue rows keep the listing notice and Remove.
 
 ## Station list (virtualized)
 - Scroll container: `[data-result-scroller]` inside the panel (the dialog scrolls separately). Items are absolutely
