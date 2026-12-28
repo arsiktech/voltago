@@ -56,6 +56,31 @@ function unexpectedBrowserErrors(
   });
 }
 
+// Strict per-step waiver for synthetic HTTP failures injected by a QA contract.
+// Requires exact HTTP status + non-empty URL matching pathname/urlPattern (+ optional scenario).
+function isExpectedInjectedHttpError(e, allowed = []) {
+  if (!e || e.type !== "error" || !e.url) return false;
+  const m = /^Failed to load resource: the server responded with a status of (\d{3})\b/i.exec(String(e.text || ""));
+  if (!m) return false;
+  let u; try { u = new URL(e.url); } catch { return false; }
+  const st = Number(m[1]);
+  return (allowed || []).some((r) => r && r.status === st && (r.pathname || r.urlPattern) && (!r.scenario || r.scenario === e.scenario) && (!r.pathname || u.pathname === r.pathname) && (!r.urlPattern || r.urlPattern.test(u.href)));
+}
+const filterUnexpectedBrowserEntries = (entries, { allowedHttpErrors = [], includeWarnings = false, allowServiceWorkerRegistrationBlocked = false, ignoreChromiumReadPixels = false } = {}) =>
+  unexpectedBrowserErrors(
+    (entries || []).filter((e) => !isExpectedInjectedHttpError(e, allowedHttpErrors))
+      .map((e) => `${e.type}: ${e.scenario ? `[${e.scenario}] ` : ""}${e.text}${e.url ? ` (${e.url})` : ""}`)
+      .filter((line) => !(ignoreChromiumReadPixels && isChromiumReadPixelsDiagnostic(line))),
+    { includeWarnings, allowServiceWorkerRegistrationBlocked },
+  );
+const windowedTariff = (p, label) => ({ price_min: p, current_price_min: p, is_free: p === 0, pricing: [{ price: p, valid_from: "08:00", valid_until: "22:00", is_currently_valid: true }], price_window_status: { label, is_currently_within_standard: true, current_price_min: p } });
+const seedSaved = (page, items, theme) => page.addInitScript(({ items, theme }) => {
+  if (theme) localStorage.setItem("volta-theme", theme);
+  localStorage.setItem("volta.savedChargers.signedIn", "1");
+  localStorage.setItem("volta.savedChargers", JSON.stringify(items));
+  Object.defineProperty(navigator, "geolocation", { configurable: true, value: { getCurrentPosition(_s, e) { e({ code: 1 }); } } });
+}, { items, theme });
+
 // Use the driver's real modal interaction, never call showModal through evaluation.
 async function openFilters(page) {
   const dialog = page.getByRole("dialog", { name: "All filters", exact: true });
@@ -117,5 +142,9 @@ module.exports = {
   installDeterministicBasemap,
   isExpectedBasemapNoise,
   isChromiumReadPixelsDiagnostic,
+  isExpectedInjectedHttpError,
+  filterUnexpectedBrowserEntries,
+  windowedTariff,
+  seedSaved,
   unexpectedBrowserErrors,
 };

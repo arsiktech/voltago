@@ -200,6 +200,7 @@ function StationCardBase({
   signedIn = false,
   saved = false,
   onSave,
+  outsideSearchArea = false,
 }: {
   st: Station
   selected?: boolean
@@ -209,6 +210,7 @@ function StationCardBase({
   signedIn?: boolean
   saved?: boolean
   onSave?: (station: Station) => void
+  outsideSearchArea?: boolean
 }) {
   const reduceMotion = useReducedMotion()
   const [open, setOpen] = useState(false)
@@ -261,6 +263,8 @@ function StationCardBase({
     </motion.a>
   ) : null
 
+  const isSelected = Boolean(selected && !outsideSearchArea)
+
   return (
     <motion.article
       aria-labelledby={`${detailsId}-title`}
@@ -275,23 +279,23 @@ function StationCardBase({
       transition={{ duration: 0.24, delay: Math.min(index, 8) * 0.035, ease: [0.2, 0, 0, 1] }}
       className="card relative overflow-hidden p-4 tabular-nums transition-colors"
       style={
-        selected
+        isSelected
           ? { borderColor: 'var(--brand)', background: 'var(--surface)' }
           : undefined
       }
     >
       <div
-        role="button"
-        aria-current={selected ? 'true' : undefined}
-        tabIndex={0}
-        onClick={() => onSelect?.(st.id)}
-        onKeyDown={(e) => {
+        role={outsideSearchArea ? undefined : 'button'}
+        aria-current={isSelected ? 'true' : undefined}
+        tabIndex={outsideSearchArea ? undefined : 0}
+        onClick={outsideSearchArea ? undefined : () => onSelect?.(st.id)}
+        onKeyDown={outsideSearchArea ? undefined : (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             onSelect?.(st.id)
           }
         }}
-        className="relative z-10 cursor-pointer rounded-lg focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand"
+        className={outsideSearchArea ? 'relative z-10' : 'relative z-10 cursor-pointer rounded-lg focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand'}
       >
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
@@ -301,6 +305,11 @@ function StationCardBase({
             {(st.city || st.address) && (
               <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted [overflow-wrap:anywhere]">
                 {[cityLabel(st.city), st.address].filter(Boolean).join(' · ')}
+              </p>
+            )}
+            {outsideSearchArea && (
+              <p data-outside-search-area className="mt-1.5 inline-flex items-center rounded-md border border-border bg-surface-2 px-2 py-0.5 text-xs font-medium text-fg-soft">
+                Outside current search area
               </p>
             )}
           </div>
@@ -390,14 +399,14 @@ function StationCardBase({
           <button
             type="button"
             data-save-charger={st.id}
-            aria-pressed={signedIn ? saved : undefined}
-            aria-label={signedIn ? `${saved ? 'Saved' : 'Save'} ${stationTitle(st)}` : `Sign in to save ${stationTitle(st)}`}
-            aria-description={saved && signedIn ? 'Activate to remove from Saved.' : 'Saved in this browser only. No account is created.'}
-            title={saved && signedIn ? 'Remove from Saved' : 'Save in this browser only. No account is created.'}
+            aria-pressed={!outsideSearchArea && signedIn ? saved : undefined}
+            aria-label={outsideSearchArea ? `Remove ${stationTitle(st)}` : signedIn ? `${saved ? 'Saved' : 'Save'} ${stationTitle(st)}` : `Sign in to save ${stationTitle(st)}`}
+            aria-description={outsideSearchArea ? undefined : saved && signedIn ? 'Activate to remove from Saved.' : 'Saved in this browser only. No account is created.'}
+            title={outsideSearchArea || (saved && signedIn) ? 'Remove from Saved' : 'Save in this browser only. No account is created.'}
             onClick={event => { if (event.detail <= 1) onSave(st) }}
-            className={`${secondaryActionClass} aria-pressed:border-brand aria-pressed:bg-brand aria-pressed:text-brand-contrast`}
+            className={outsideSearchArea ? secondaryActionClass : `${secondaryActionClass} aria-pressed:border-brand aria-pressed:bg-brand aria-pressed:text-brand-contrast`}
           >
-            {signedIn ? (saved ? 'Saved' : 'Save') : 'Sign in to save'}
+            {outsideSearchArea ? 'Remove' : signedIn ? (saved ? 'Saved' : 'Save') : 'Sign in to save'}
           </button>
         )}
         <motion.button

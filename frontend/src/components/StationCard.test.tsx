@@ -106,6 +106,12 @@ describe('compact station cards', () => {
     expect(markup).toContain('Free for customers with a purchase')
     expect(markup).not.toContain('Unknown')
   })
+
+  it('renders outside-area saved cards with full details, Remove, and no selection border or map-select target', () => {
+    const html = renderToStaticMarkup(<StationCard st={row({ price_min: 0.22, verification: { price_verified: true } })} animateIn={false} selected signedIn saved outsideSearchArea onSelect={() => {}} onSave={() => {}} />)
+    for (const s of ['Outside current search area', 'data-outside-search-area', '€0.22', 'Open in Maps', 'Details', 'aria-label="Remove Example charger"', '>Remove<']) expect(html).toContain(s)
+    for (const s of ['aria-current="true"', 'border-color:var(--brand)', 'role="button"']) expect(html).not.toContain(s)
+  })
 })
 
 describe('map pin labels', () => {

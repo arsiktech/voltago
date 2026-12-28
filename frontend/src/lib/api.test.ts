@@ -8,6 +8,7 @@ import {
   chargersUrl,
   getJSON,
   publicTransportErrorMessage,
+  savedChargersQueryOptions,
   TransportError,
   stationDetailsQueryOptions,
 } from './api'
@@ -425,6 +426,40 @@ describe('finder payload safety', () => {
     const client = new QueryClient()
     const result = await client.fetchQuery(chargersQueryOptions({ filters: DEFAULT_FILTERS }))
     expect(result.stations).toEqual(payload.stations)
+    client.clear()
+  })
+})
+
+describe('saved chargers lookup contract', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('batches <= 25 deduplicated IDs with no coordinates and strips live authority', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      calls.push(url)
+      const ids = new URL(url, 'http://volta.local').searchParams.get('ids')?.split(',') || []
+      return {
+        ok: true,
+        json: async () => ({ snapshot: 'snap-saved-1', leads: [], stations: ids.map((id) => ({ id, name: id, lat: 28.12, lon: -15.43, lead: false, verification: { live_verified: true, price_verified: true } })) }),
+      }
+    }))
+    const client = new QueryClient()
+    const ids = [...Array.from({ length: 27 }, (_, i) => `s-${String(i).padStart(2, '0')}`), 's-00']
+    const res = await client.fetchQuery(savedChargersQueryOptions(ids))
+    expect(calls).toHaveLength(2)
+    for (const rawUrl of calls) {
+      const u = new URL(rawUrl, 'http://volta.local')
+      expect([u.pathname, [...u.searchParams.keys()]]).toEqual(['/api/saved-chargers', ['ids']])
+      expect(u.searchParams.get('ids')!.split(',').length).toBeLessThanOrEqual(25)
+    }
+    expect([res.stations.length, res.snapshot, res.stations.every((r) => r.lead === true && r.verification?.live_verified === false && r.detail_snapshot === 'snap-saved-1')]).toEqual([27, 'snap-saved-1', true])
+    client.clear()
+  })
+
+  it('rejects malformed saved-chargers responses', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ stations: [{ name: 'No id' }] }) })))
+    const client = new QueryClient()
+    await expect(client.fetchQuery(savedChargersQueryOptions(['s-1']))).rejects.toMatchObject({ kind: 'invalid-response' })
     client.clear()
   })
 })

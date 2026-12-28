@@ -29,6 +29,7 @@ export function evidenceEuro(value: number): string {
 
 /** A schedule's lowest rate may be hours away. Keep it in Details, not the current comparison. */
 export function finderPrice(st: Station): number | null {
+  if (st.price_stale) return null
   const status = st.price_window_status
   let amount = st.price_min ?? (st.is_free === true ? 0 : null)
   if (st.pricing?.some(w => w.valid_from || w.valid_until || w.days || w.hours_unpublished)) {
@@ -44,6 +45,7 @@ export function finderPrice(st: Station): number | null {
 }
 
 export function priceText(st: Station): string {
+  if (st.price_stale) return '—'
   const value = finderPrice(st)
   if (value === 0) return 'Free'
   if (value !== null) return evidenceEuro(value)
@@ -52,6 +54,7 @@ export function priceText(st: Station): string {
 }
 
 export function priceUnit(st: Station): string {
+  if (st.price_stale) return ''
   const value = finderPrice(st)
   if (value !== null) return value === 0 ? '' : '/kWh'
   return knownAmount(st.tariff_details?.hour_eur) ? '/hour' : ''
@@ -68,7 +71,7 @@ export function tariffNotes(st: Station): string[] {
   const notes: string[] = []
   const minimum = tariff.minimum_eur ?? tariff.components?.find((c) => c.type === 'MINIMUM')?.price
   if (knownAmount(minimum)) notes.push(`Minimum charge €${minimum.toFixed(2)}`)
-  if ((knownAmount(st.price_min) || st.is_free) && knownAmount(tariff.hour_eur)) {
+  if (!st.price_stale && (knownAmount(st.price_min) || st.is_free) && knownAmount(tariff.hour_eur)) {
     notes.push(`Charging time €${tariff.hour_eur.toFixed(2)}/hour`)
   }
   for (const component of tariff.components || []) {
@@ -101,7 +104,7 @@ export function sourcePageConnectors(st: Station): Connector[] {
 
 /** A numeric/free price is displayable as a map price only with explicit evidence. */
 export function hasVerifiedPrice(st: Station): boolean {
-  return st.cache_stale !== true && st.verification?.price_verified === true
+  return st.cache_stale !== true && st.price_stale !== true && st.verification?.price_verified === true
 }
 
 function isPublicWebHostname(rawHostname: string): boolean {
