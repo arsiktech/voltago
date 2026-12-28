@@ -18,6 +18,7 @@ export function StationList({
   scrollPaddingStart = 0,
   signedIn = false,
   savedIds,
+  outsideIds,
   onSave,
 }: {
   rows: Station[]
@@ -30,6 +31,7 @@ export function StationList({
   scrollPaddingStart?: number
   signedIn?: boolean
   savedIds?: ReadonlySet<string>
+  outsideIds?: ReadonlySet<string>
   onSave?: (station: Station) => void
 }) {
   const reduceMotion = useReducedMotion()
@@ -54,13 +56,16 @@ export function StationList({
   const items = virtualizer.getVirtualItems()
 
   return (
-    <div style={{ height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>
+    <div role="list" aria-label="Chargers" style={{ height: virtualizer.getTotalSize(), width: '100%', position: 'relative' }}>
       {items.map((vi) => {
         const st = rows[vi.index]
         if (!st) return null
         return (
           <div
             key={vi.key}
+            role="listitem"
+            aria-posinset={vi.index + 1}
+            aria-setsize={rows.length}
             data-index={vi.index}
             ref={virtualizer.measureElement}
             className="station-virtual-row"
@@ -75,6 +80,7 @@ export function StationList({
                 animateIn={vi.index < 8}
                 signedIn={signedIn}
                 saved={savedIds?.has(st.id) ?? false}
+                outsideArea={outsideIds?.has(st.id)}
                 onSave={onSave}
               />
             </div>

@@ -1,4 +1,6 @@
 /** Saved chargers stay in this browser. Sign in does not create a server account. */
+import type { Filters, Station } from '../types'
+import { passesFilters } from './format'
 
 const SESSION_KEY = 'volta.savedChargers.signedIn'
 const SAVED_KEY = 'volta.savedChargers'
@@ -12,6 +14,40 @@ export type SavedCharger = {
   id: string
   name: string
   city: string | null
+}
+
+/** Project the already filtered, ranked results. The stored list stays newest first. */
+export function savedResults<T extends { id: string }>(rows: readonly T[], saved: SavedCharger[], newestFirst: boolean): T[] {
+  const rank = new Map(saved.map((item, index) => [item.id, index]))
+  const matches = rows.filter(row => rank.has(row.id))
+  return newestFirst ? matches.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!) : matches
+}
+
+/** Supplement Saved only. Never feed an out-of-area card back to the map or closest route. */
+export function savedCards(
+  saved: SavedCharger[], panel: Station[], known: ReadonlyMap<string, Station>, catalogue: Station[],
+  inArea: (station: Station) => boolean, filters: Filters, newestFirst: boolean,
+) {
+  const rows = new Map(panel.map(st => [st.id, st]))
+  const directory = new Map(catalogue.map(st => [st.id, st]))
+  const outsideIds = new Set<string>()
+  const missing: SavedCharger[] = []
+  for (const item of saved) {
+    const station = known.get(item.id) ?? rows.get(item.id) ?? directory.get(item.id)
+    if (!station) {
+      missing.push(item)
+      continue
+    }
+    const outside = !inArea(station)
+    if (outside) outsideIds.add(station.id)
+    // Preserve the finder's decision to hide in-area rows excluded by filters.
+    if (!outside && (known.has(item.id) || rows.has(item.id))) continue
+    // A previous area's availability and travel estimates are not valid here.
+    const row = { ...station, lead: true, distance_km: undefined, drive_eta_min_est: undefined }
+    if (passesFilters(row, filters, '') && !(row.cache_stale && filters.maxPrice !== null)) rows.set(item.id, row)
+    else rows.delete(item.id)
+  }
+  return { rows: savedResults([...rows.values()], saved, newestFirst), missing, outsideIds }
 }
 
 export function browserStorage(): Storage | null {
@@ -30,13 +66,12 @@ export function readSignedIn(storage: Storage): boolean {
   }
 }
 
-export function writeSignedIn(storage: Storage, signedIn: boolean): void {
+export function writeSignedIn(storage: Storage, signedIn: boolean): boolean {
   try {
     if (signedIn) storage.setItem(SESSION_KEY, '1')
     else storage.removeItem(SESSION_KEY)
-  } catch {
-    /* The in-memory choice still applies for this visit. */
-  }
+    return true
+  } catch { return false }
 }
 
 function cleanText(value: unknown, limit: number): string {

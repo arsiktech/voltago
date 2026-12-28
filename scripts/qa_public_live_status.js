@@ -45,17 +45,23 @@ async function run(browser, feed, mobile, theme) {
   const logs = [];
   page.on("pageerror", error => logs.push(`pageerror: ${error.message}`));
   page.on("console", message => logs.push(`${message.type()}: ${message.text()}`));
-  await page.addInitScript(theme => localStorage.setItem("volta-theme", theme), theme);
+  await page.addInitScript(theme => {
+    localStorage.setItem("volta-theme", theme);
+    // Overview responses are always non-live. Enter nearby mode without real GPS.
+    Object.defineProperty(navigator, "geolocation", { value: {
+      getCurrentPosition: success => success({ coords: { latitude: 41.39, longitude: 2.17 } }),
+    } });
+  }, theme);
   await installDeterministicBasemap(page);
   await page.route("**/api/**", route => route.fulfill({ json: route.request().url().includes("/api/chargers")
-    ? { stations: [fixture(feed, stale)], leads: [], cache: { stale: false, fresh_live_authority: !stale }, meta: { coverage: { mode: "standard" } } }
+    ? { stations: new URL(route.request().url()).searchParams.has("overview") ? [] : [fixture(feed, stale)], leads: [], cache: { stale: false, fresh_live_authority: !stale }, meta: { coverage: { mode: "standard" } } }
     : {} }));
   await page.goto(base, { waitUntil: "domcontentloaded" });
   await page.bringToFront();
   const card = page.locator('[data-station="public-status-fixture"]');
   await card.waitFor({ state: "visible" });
   assert.equal(await card.locator('[data-availability="live"]').count(), 1);
-  assert.match(await card.innerText(), /\b1\s+free\b/);
+  assert.match(await card.innerText(), /\b1\s+available\b/);
   assert.equal(await card.locator(".pill-go").count(), 0, "Unknown price cannot imply Go now");
   await card.getByRole("button", { name: "Source details for UITest public status disclosure" }).click();
   await card.getByText("Feed published:", { exact: false }).waitFor();
@@ -77,7 +83,7 @@ async function run(browser, feed, mobile, theme) {
   stale = true;
   await page.reload({ waitUntil: "domcontentloaded" });
   await card.locator('[data-availability="not-live"]').waitFor();
-  assert(!/\b1\s+free\b/.test(await card.innerText()), "Cached feed cannot claim current availability");
+  assert(!/\b1\s+(?:free|available)\b/.test(await card.innerText()), "Cached feed cannot claim current availability");
   assert.equal(await card.locator(".pill-go").count(), 0);
   assert.deepEqual(unexpectedBrowserErrors(logs, { allowServiceWorkerRegistrationBlocked: true }), []);
   results.push({ feed, mobile, theme, metrics, freshDisclosure: true, staleFailClosed: true });

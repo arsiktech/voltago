@@ -5,6 +5,7 @@
   color: var(--fg);
   background: var(--bg);
   min-height: 100dvh;
+  overflow-wrap: anywhere;
 }
 
 .matrix-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
@@ -27,7 +28,6 @@
   margin-bottom: 14px;
 }
 
-.matrix-search input,
 .matrix-search select {
   font: inherit;
   padding: 10px 12px;
@@ -35,33 +35,6 @@
   border-radius: 10px;
   background: var(--surface);
   color: var(--fg);
-}
-
-.matrix-suggestions {
-  list-style: none;
-  margin: 0;
-  padding: 4px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-}
-
-.matrix-suggestions button {
-  width: 100%;
-  text-align: left;
-  font: inherit;
-  padding: 8px 10px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--fg);
-  cursor: pointer;
-}
-
-.matrix-suggestions button:hover,
-.matrix-suggestions button:focus-visible {
-  background: var(--surface-2);
 }
 
 .matrix-legend {
@@ -160,6 +133,8 @@
   cursor: pointer;
 }
 
+button.matrix-cell { width: 44px; height: 44px; }
+
 .matrix-cell:focus-visible,
 .matrix-cell.is-active {
   outline: 3px solid var(--verify);
@@ -201,6 +176,7 @@
 .matrix-detail h2 {
   font-size: 1.05rem;
   margin: 0 0 8px;
+  scroll-margin-block-end: 4rem;
 }
 
 .matrix-detail dl {

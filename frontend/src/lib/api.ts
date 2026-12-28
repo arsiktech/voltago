@@ -1,6 +1,7 @@
 import { keepPreviousData, queryOptions, useQuery } from '@tanstack/react-query'
 import type { Bbox, ChargersResponse, Coords, Filters, GeocodeResult, Station } from '../types'
 import type { ChargerListing } from './savedChargers'
+import { validCoordinates } from './geo'
 
 const PUBLIC_TRANSPORT_ERROR =
   'Live data is temporarily unavailable. Check your connection and try again.'
@@ -171,6 +172,39 @@ export function stationDetailsQueryOptions(id: string, snapshot: string) {
 
 const CHARGER_LISTING_BATCH = 25
 
+/** Static catalogue only. Only send missing canonical IDs, never the active location. */
+export function savedCatalogueQueryOptions(ids: string[]) {
+  const canonical = [...new Set(ids.filter(id => /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(id)))]
+  return queryOptions({
+    // A 409 on deferred evidence invalidates the charger summaries, including these.
+    queryKey: ['chargers', 'saved', canonical],
+    queryFn: async ({ signal }) => {
+      const rows: Station[] = []
+      for (let at = 0; at < canonical.length; at += CHARGER_LISTING_BATCH) {
+        const batch = canonical.slice(at, at + CHARGER_LISTING_BATCH)
+        const params = new URLSearchParams({ ids: batch.join(',') })
+        const result = await getJSON<ChargersResponse & { snapshot: string }>(`/api/saved-chargers?${params}`, 15000, signal)
+        if (!Array.isArray(result?.stations) || typeof result.snapshot !== 'string' || !result.snapshot) {
+          throw new TransportError('invalid-response')
+        }
+        const expected = new Set(batch)
+        for (const station of result.stations) {
+          if (!expected.delete(station?.id) || !validCoordinates(station) || station.detail_snapshot !== result.snapshot) {
+            throw new TransportError('invalid-response')
+          }
+          const stale = station.cache_stale || result.cache?.stale || result.cache?.offline || result.meta?.offline === true
+          rows.push({ ...station, lead: true, cache_stale: stale })
+        }
+      }
+      return rows
+    },
+    enabled: canonical.length > 0,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  })
+}
+
 /** Listing records for saved chargers absent from the results, keyed by charger ID. */
 export function chargerListingQueryOptions(ids: string[]) {
   return queryOptions({
@@ -203,8 +237,9 @@ export function geocodeQueryOptions(query: string) {
   })
 }
 
-export function useGeocode(query: string) {
-  return useQuery(geocodeQueryOptions(query))
+export function useGeocode(query: string, active = true) {
+  const options = geocodeQueryOptions(query)
+  return useQuery({ ...options, enabled: active && options.enabled })
 }
 
 // NOTE: the old useIntel() hook was removed — it was never called. Intelligence-first render

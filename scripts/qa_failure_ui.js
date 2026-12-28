@@ -46,7 +46,7 @@ function snapshotPage() {
         badges.includes("Live") ||
         !!el.querySelector('[data-availability="live"]') ||
         !!el.querySelector('.pill-go') ||
-        facts.some((fact) => /^(?:\d+ free|\d+ in use|\d+ out|Live · status unknown)$/.test(fact)),
+        facts.some((fact) => /^(?:\d+ available|\d+ in use|\d+ out|Live · status unknown)$/.test(fact)),
     };
   });
   const errorCardEl = [...document.querySelectorAll(".card")].find((c) =>

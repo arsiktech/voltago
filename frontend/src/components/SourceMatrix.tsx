@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { SearchBar } from './SearchBar'
 import { FeedbackButton } from './FeedbackButton'
 import { useTheme } from '../hooks/useTheme'
 import { useQuery } from '@tanstack/react-query'
-import { getJSON, useGeocode } from '../lib/api'
+import { getJSON } from '../lib/api'
 import { publicWebUrl } from '../lib/format'
 import type { GeocodeResult } from '../types'
 import {
@@ -29,11 +30,16 @@ function Clock({ label, value }: { label: string; value: string | null | undefin
   )
 }
 
-function CellDetail({ column, location, cell }: { column: MatrixColumn; location: MatrixLocation; cell: MatrixCell }) {
+function CellDetail({ id, column, location, cell }: { id: string; column: MatrixColumn; location: MatrixLocation; cell: MatrixCell }) {
   const fetch = column.last_fetch
+  const heading = useRef<HTMLHeadingElement>(null)
+  useLayoutEffect(() => {
+    // Reveal the selected source and its state without moving focus out of the grid.
+    heading.current?.scrollIntoView({ block: 'nearest' })
+  }, [column.id, location.id])
   return (
-    <section className="matrix-detail" aria-live="polite">
-      <h2>
+    <section id={id} className="matrix-detail" aria-labelledby={`${id}-title`} aria-live="polite">
+      <h2 ref={heading} id={`${id}-title`}>
         {column.label} · {location.name}
       </h2>
       <p className={`matrix-chip matrix-${cell.state}`}>{STATE_LABEL[cell.state]}</p>
@@ -90,11 +96,19 @@ function CellDetail({ column, location, cell }: { column: MatrixColumn; location
 }
 
 export function MatrixTable({ data }: { data: MatrixResponse }) {
+  const detailId = useId()
+  const opener = useRef<HTMLButtonElement | null>(null)
   const [selected, setSelected] = useState<{ location: string; column: string } | null>(null)
   const location = data.locations.find((item) => item.id === selected?.location)
   const column = data.columns.find((item) => item.id === selected?.column)
   return (
-    <>
+    <div onKeyDown={(event) => {
+      if (event.key === 'Escape' && selected) {
+        event.stopPropagation()
+        setSelected(null)
+        opener.current?.focus()
+      }
+    }}>
       <div className="matrix-scroll" role="region" aria-label="Location by source coverage" tabIndex={0}>
         <table className="matrix-table">
           <thead>
@@ -124,9 +138,13 @@ export function MatrixTable({ data }: { data: MatrixResponse }) {
                       <button
                         type="button"
                         className={`matrix-cell matrix-${cell.state}${active ? ' is-active' : ''}`}
-                        aria-label={`${col.label}: ${STATE_LABEL[cell.state]}`}
+                        aria-label={`${col.label}: ${STATE_LABEL[cell.state]} at ${loc.name}`}
                         aria-pressed={active}
-                        onClick={() => setSelected({ location: loc.id, column: col.id })}
+                        aria-controls={active ? detailId : undefined}
+                        onClick={(event) => {
+                          opener.current = event.currentTarget
+                          setSelected(active ? null : { location: loc.id, column: col.id })
+                        }}
                       />
                     </td>
                   )
@@ -136,23 +154,16 @@ export function MatrixTable({ data }: { data: MatrixResponse }) {
           </tbody>
         </table>
       </div>
-      {location && column && <CellDetail column={column} location={location} cell={location.cells[column.id]} />}
-    </>
+      {location && column && <CellDetail id={detailId} column={column} location={location} cell={location.cells[column.id]} />}
+    </div>
   )
 }
 
 export default function SourceMatrix() {
   const { theme } = useTheme()
   const [query, setQuery] = useState('')
-  const [debouncedQuery, setDebouncedQuery] = useState('')
   const [place, setPlace] = useState<GeocodeResult | null>(null)
   const [radiusKm, setRadiusKm] = useState(DEFAULT_RADIUS_KM)
-  useEffect(() => {
-    const next = place ? '' : query.trim()
-    const timer = window.setTimeout(() => setDebouncedQuery(next), next ? 200 : 0)
-    return () => window.clearTimeout(timer)
-  }, [place, query])
-  const geocode = useGeocode(place || !query.trim() ? '' : debouncedQuery)
   const area = place ? searchArea(place, radiusKm) : null
   const bbox = area?.bbox ?? null
   const choosePlace = (result: GeocodeResult) => {
@@ -168,6 +179,9 @@ export default function SourceMatrix() {
     <main className="matrix-page">
       <header className="matrix-header">
         <div>
+          <a className="inline-flex min-h-11 items-center gap-2 text-sm font-semibold underline underline-offset-4" href="/">
+            <span aria-hidden="true">←</span> Charger map
+          </a>
           <h1>Charger source coverage</h1>
           <p>
             Which public sources list each charging location. A cell shows coverage, not availability, price or whether
@@ -176,39 +190,17 @@ export default function SourceMatrix() {
         </div>
         <FeedbackButton theme={theme} />
       </header>
-      <form
-        className="matrix-search"
-        onSubmit={(event) => {
-          event.preventDefault()
-          const first = geocode.data?.results?.[0]
-          if (first) choosePlace(first)
-        }}
-      >
+      <div className="matrix-search" role="search" aria-label="Source coverage">
         <label htmlFor="matrix-query">Address or place</label>
-        <input
-          id="matrix-query"
+        <SearchBar
+          inputId="matrix-query"
           value={place ? place.label : query}
-          onChange={(event) => {
+          onChange={(value) => {
             setPlace(null)
-            setQuery(event.target.value)
+            setQuery(value)
           }}
-          placeholder="Calle Mayor 1, Madrid"
-          autoComplete="off"
+          onPlaceSelect={choosePlace}
         />
-        {!place && (geocode.data?.results?.length ?? 0) > 0 && (
-          <ul className="matrix-suggestions">
-            {geocode.data!.results.slice(0, 5).map((result, index) => (
-              <li key={`${result.lat},${result.lon}-${index}`}>
-                <button type="button" onClick={() => choosePlace(result)}>
-                  {result.label}
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        {!place && geocode.isSuccess && geocode.data.results.length === 0 && (
-          <p role="status">No place found. Try a town or a shorter address.</p>
-        )}
         {area && !area.fromPlace && (
           <>
             <label htmlFor="matrix-radius">Search radius</label>
@@ -221,7 +213,7 @@ export default function SourceMatrix() {
             </select>
           </>
         )}
-      </form>
+      </div>
       <ul className="matrix-legend" aria-label="Cell states">
         {(Object.keys(STATE_LABEL) as CellState[]).map((state) => (
           <li key={state}>
@@ -229,14 +221,20 @@ export default function SourceMatrix() {
           </li>
         ))}
       </ul>
-      {matrix.isPending && bbox && <p>Loading sources…</p>}
-      {matrix.isError && <p role="alert">The coverage table could not be loaded. Try again.</p>}
+      {matrix.isPending && bbox && <p role="status">Loading sources…</p>}
+      {matrix.isError && (
+        <div role="alert">
+          The coverage table could not be loaded.{' '}
+          <button type="button" className="min-h-11 px-2 font-semibold underline" disabled={matrix.isFetching}
+            onClick={() => void matrix.refetch()}>Retry coverage</button>
+        </div>
+      )}
       {area && matrix.data && matrix.data.locations.length === 0 && (
-        <p>No charging locations are known in {areaText(area)}.</p>
+        <p role="status">No charging locations are known in {areaText(area)}.</p>
       )}
       {area && matrix.data && matrix.data.locations.length > 0 && (
         <>
-          <p className="matrix-meta">
+          <p className="matrix-meta" role="status">
             {matrix.data.locations.length} locations nearest first in {areaText(area)}
             {area.capped ? ', the largest area one search covers' : ''}
             {matrix.data.truncated ? ' (more exist; search closer to narrow)' : ''}.{' '}
@@ -244,7 +242,7 @@ export default function SourceMatrix() {
               ? `Data built ${matrix.data.generated_at.slice(0, 16).replace('T', ' ')} UTC.`
               : 'Data build time unknown.'}
           </p>
-          <MatrixTable data={matrix.data} />
+          <MatrixTable key={bbox} data={matrix.data} />
         </>
       )}
     </main>

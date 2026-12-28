@@ -95,6 +95,14 @@ async function main() {
       assert.equal(await manual.inputValue(), expectedPrompt);
       await manual.focus();
       assert(await manual.evaluate(element => element.selectionStart === 0 && element.selectionEnd === element.value.length));
+      assert(await page.locator("[data-result-scroller]").evaluate(el =>
+        el.clientHeight >= el.querySelector(".results-heading").offsetHeight + 44
+      ), "Copy fallback must leave the results heading and an action reachable");
+      await manual.press("Escape");
+      assert.equal(await manual.count(), 0);
+      assert(await page.locator("button.agent-connect").evaluate(el => el === document.activeElement));
+      await page.locator("button.agent-connect").click();
+      await manual.waitFor();
       assert.equal(await page.locator("dialog[open]").count(), 0);
       await expectAgentButton(page, "Copy AI prompt");
       await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: {

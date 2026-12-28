@@ -8,7 +8,7 @@ export function EmptyStateVisual({ tone = 'quiet' }: { tone?: 'quiet' | 'offline
 
   return (
     <svg
-      className="empty-state-visual mx-auto mb-3 h-24 w-40"
+      className="empty-state-visual mx-auto mb-2 h-12 w-20 md:mb-3 md:h-24 md:w-40"
       viewBox="0 0 160 96"
       fill="none"
       aria-hidden="true"

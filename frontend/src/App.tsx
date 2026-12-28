@@ -2,7 +2,7 @@ import { Component, Suspense, lazy, useCallback, useEffect, useLayoutEffect, use
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { ChevronDown, LocateFixed, Moon, RefreshCw, Search, Sun, ArrowUpRight, List, Map as MapIcon } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
-import { chargerListingQueryOptions, publicTransportErrorMessage, useChargers } from './lib/api'
+import { chargerListingQueryOptions, publicTransportErrorMessage, savedCatalogueQueryOptions, useChargers } from './lib/api'
 import { discoveryRows, readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
 import { boxAround, containsCoordinate, isLiveBbox, normalizeBbox, widerBoxAround } from './lib/geo'
 import {
@@ -11,6 +11,7 @@ import {
   displayName,
   chooseChargersData,
   inViewport,
+  hasLiveStatus,
   isMapLocationVerified,
   isRouteReady,
   mapsUrl,
@@ -27,6 +28,7 @@ import {
   readSaved,
   readSignedIn,
   savedAbsenceText,
+  savedCards,
   savedStorageChanged,
   writeSaved,
   writeSignedIn,
@@ -300,8 +302,16 @@ function LoadingCards() {
 function DataHonestyDisclosure() {
   const reduceMotion = useReducedMotion()
   const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
   return (
-    <div className="data-honesty flex-none border-t border-border px-6 py-1 text-xs text-muted">
+    <div className="data-honesty max-h-[55%] flex-none overflow-y-auto overscroll-contain border-t border-border px-6 py-1 text-xs text-muted"
+      onKeyDown={(event) => {
+        if (open && event.key === 'Escape') {
+          event.stopPropagation()
+          setOpen(false)
+          trigger.current?.focus()
+        }
+      }}>
       <div className="flex flex-wrap items-center justify-between gap-x-4">
         <AgentConnection />
         <a
@@ -312,6 +322,7 @@ function DataHonestyDisclosure() {
           <ArrowUpRight size={14} aria-hidden="true" />
         </a>
         <motion.button
+          ref={trigger}
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
@@ -365,7 +376,10 @@ export default function App() {
   }, [filters.maxPrice])
   const requestFilters = { ...filters, maxPrice: requestMaxPrice }
   const [search, setSearch] = useState('')
+  const searchRef = useRef<HTMLInputElement>(null)
   const [showSaved, setShowSaved] = useState(false)
+  const [newestFirst, setNewestFirst] = useState(true)
+  const [finderCovered, setFinderCovered] = useState(false)
   const [signedIn, setSignedIn] = useState(() => {
     const storage = browserStorage()
     return storage ? readSignedIn(storage) : false
@@ -376,12 +390,14 @@ export default function App() {
   })
   const savedIds = useMemo(() => new Set(saved.map((item) => item.id)), [saved])
   const memoryOnly = useRef(false)
+  const [saveWarning, setSaveWarning] = useState(false)
   useEffect(() => {
     const sync = (event: StorageEvent) => {
       const storage = browserStorage()
       if (!storage || event.storageArea !== storage || !savedStorageChanged(event.key) || memoryOnly.current) return
       setSignedIn(readSignedIn(storage))
       setSaved(readSaved(storage))
+      setSaveWarning(false)
     }
     window.addEventListener('storage', sync)
     return () => window.removeEventListener('storage', sync)
@@ -398,6 +414,7 @@ export default function App() {
   const explicitAreaIntentAt = useRef(0)
   const listRef = useRef<HTMLDivElement>(null)
   const headingRef = useRef<HTMLDivElement>(null)
+  const countRef = useRef<HTMLHeadingElement>(null)
   const statusRef = useRef<HTMLDivElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
   const [scrolled, setScrolled] = useState(false)
@@ -409,7 +426,7 @@ export default function App() {
     // A previous scroll position can hide the first result of a much shorter list.
     const scroller = listRef.current
     if (scroller) scroller.scrollTop = 0
-  }, [filters, committedBbox, showSaved])
+  }, [filters, committedBbox, showSaved, newestFirst])
 
   // Keep the one privacy-safe offline catalogue observed independently of GPS
   // and viewport queries. Those queries are deliberately never persisted by SW.
@@ -534,28 +551,32 @@ export default function App() {
     [effectiveData, origin, overview],
   )
 
+  // The Mainland rectangle overlaps Mallorca. Apply the same exclusions to
+  // pins and cards until a gesture hands scope back to the literal viewport.
+  const regionBounds = overview && region ? committedBbox : null
+  const inRegion = useCallback((st: Station) => {
+    if (!regionBounds) return true
+    if (region === 'Mainland' && typeof st.lat === 'number' && typeof st.lon === 'number' && inViewport(st, REGIONS[2].bbox)) return false
+    return inViewport(st, regionBounds)
+  }, [regionBounds, region])
+
   // Shared chip-filtered rows. The list can still show weaker leads with honest labels;
   // the map gets a stricter verified-location subset below so a pin never implies a
   // directory/community coordinate is exact.
   const filteredRows = useMemo(
-    () => allRows.filter((st) => passesFilters(st, filters, '')),
-    [allRows, filters],
+    () => allRows.filter((st) => inRegion(st) && passesFilters(st, filters, '')),
+    [allRows, filters, inRegion],
   )
   const mapRows = useMemo(() => discoveryRows(inventory.data?.leads || [], allRows)
-    .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && passesFilters(st, filters, '') && isMapLocationVerified(st)),
-    [inventory.data, allRows, filters, showSaved, signedIn, savedIds])
+    .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && inRegion(st) && passesFilters(st, filters, '') && isMapLocationVerified(st)),
+    [inventory.data, allRows, filters, showSaved, signedIn, savedIds, inRegion])
   // Region shortcuts and location searches own their bounds independently of the map.
   // Intentional map exploration clears an overview region to follow the visible bounds;
   // camera-only changes (selection/resize) must not silently alter the chosen search area.
   const listScopeBbox = overview ? (committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox) : committedBbox
-  // The mainland camera rectangle overlaps Mallorca. Keep island inventory in its
-  // own region when the shortcut owns scope; manually explored map bounds stay literal.
-  const excludeBalearics = overview && committedBbox != null && region === 'Mainland'
   const listRows = useMemo(
-    () => filteredRows.filter((st) => inViewport(st, listScopeBbox) && !(
-      excludeBalearics && typeof st.lat === 'number' && typeof st.lon === 'number' && inViewport(st, REGIONS[2].bbox)
-    )),
-    [filteredRows, listScopeBbox, excludeBalearics],
+    () => regionBounds ? filteredRows : filteredRows.filter(st => inViewport(st, listScopeBbox)),
+    [filteredRows, listScopeBbox, regionBounds],
   )
   const routeReadyRows = useMemo(() => listRows.filter(row => isRouteReady(row) &&
     (!showSaved || (signedIn && savedIds.has(row.id)))), [listRows, showSaved, signedIn, savedIds])
@@ -569,39 +590,74 @@ export default function App() {
       : listRows,
     [listRows, selectedRow],
   )
-  const stationsById = useMemo(() => new Map(allRows.map((station) => [station.id, station])), [allRows])
-  const savedInResults = useMemo(
-    () => saved.flatMap((item) => {
-      const station = stationsById.get(item.id)
-      return station && passesFilters(station, filters, '') ? [station] : []
-    }),
-    [saved, stationsById, filters],
-  )
-  const savedMissing = showSaved && signedIn ? saved.filter((item) => !stationsById.has(item.id)) : []
-  const savedListing = useQuery(chargerListingQueryOptions(savedMissing.map((item) => item.id)))
+  const cachedSummary = query.isPlaceholderData || effectiveData?.cache?.stale === true ||
+    effectiveData?.cache?.offline === true || effectiveData?.meta?.offline === true
+  const { known, lookupIds } = useMemo(() => {
+    const known = new Map<string, Station>()
+    if (!showSaved || !signedIn) return { known, lookupIds: [] }
+    // The Mainland payload can include island summaries that the finder excludes.
+    // Reuse those rows without sending their IDs to the server.
+    for (const row of allRows) {
+      if (savedIds.has(row.id)) known.set(row.id, cachedSummary ? { ...row, cache_stale: true } : row)
+    }
+    if (selectedRow && !known.has(selectedRow.id)) known.set(selectedRow.id, selectedRow)
+    // The fixed directory may already have the saved station even when the
+    // regional payload doesn't. Do not reuse expired prices from a cached copy.
+    const cachedDirectory = catalogue.isError || catalogue.isPaused || catalogue.data?.cache?.stale
+    for (const row of catalogue.data?.leads ?? []) {
+      if (!savedIds.has(row.id) || known.has(row.id)) continue
+      if (!inRegion(row) || !inViewport(row, listScopeBbox)) {
+        known.set(row.id, cachedDirectory ? { ...row, cache_stale: true } : row)
+      }
+    }
+    return { known, lookupIds: saved.filter(item => !known.has(item.id)).map(item => item.id) }
+  }, [showSaved, signedIn, allRows, saved, savedIds, selectedRow, cachedSummary, catalogue.data,
+    catalogue.isError, catalogue.isPaused, inRegion, listScopeBbox])
+  const savedCatalogue = useQuery(savedCatalogueQueryOptions(lookupIds))
+  const { rows: savedInResults, missing: savedMissing, outsideIds } = useMemo(() => {
+    if (!showSaved || !signedIn) return { rows: [], missing: [], outsideIds: new Set<string>() }
+    const catalogueRows = savedCatalogue.data ?? []
+    // Keep an open disclosure mounted across a snapshot refresh without using
+    // the old price or treating a failed response as current.
+    const current = savedCatalogue.isSuccess && savedCatalogue.fetchStatus === 'idle'
+    const summaries = current ? catalogueRows : catalogueRows.map(row => ({ ...row, cache_stale: true }))
+    return savedCards(saved, panelRows, known, summaries,
+      station => inRegion(station) && inViewport(station, listScopeBbox), filters, newestFirst)
+  }, [showSaved, signedIn, saved, panelRows, known, savedCatalogue.data, savedCatalogue.isSuccess,
+    savedCatalogue.fetchStatus, inRegion, listScopeBbox, filters, newestFirst])
+  const visibleSavedCount = savedInResults.length + savedMissing.length
+  const savedListing = useQuery(chargerListingQueryOptions(savedCatalogue.isFetching ? [] : savedMissing.map(item => item.id)))
   // Clear before committing the panel/map; retaining an invalid ID would revive
   // an old selection if a filter or later response makes that station reappear.
   if (selectedId && !selectedRow && !(showSaved ? savedInResults : listRows).some(row => row.id === selectedId)) {
     setSelectedId(null)
   }
   const coverage = effectiveData?.meta?.coverage
-  const liveReady = (effectiveData?.stations || []).filter(isRouteReady).length
-  const leadCount = effectiveData?.leads?.length || 0
+  // Announce the same scope as the visible count, including filters and Saved.
+  const visibleRows = showSaved ? savedInResults : panelRows
+  const liveReady = visibleRows.filter(isRouteReady).length
+  const leadCount = visibleRows.filter(row => row.lead).length
 
   const toggleFilter = (k: FilterKey) => setFilters((f) => ({ ...f, [k]: !f[k] }))
+  const recoverFilters = (changes: Partial<Filters>) => {
+    setFilters(current => ({ ...current, ...changes }))
+    countRef.current?.focus()
+  }
 
   const updated = query.dataUpdatedAt ? ageText(new Date(query.dataUpdatedAt).toISOString()) : ''
+  const noLiveMatches = visibleRows.length > 0 && !visibleRows.some(hasLiveStatus)
+  const sourceBackedOnly = usingInstant || liveFailed || responseNotLive || noLiveMatches
+  const trustIsNotLive = overview || sourceBackedOnly
   const trustStatus = statusTrustSummary({
     overview,
-    sourceBackedOnly: usingInstant || liveFailed || responseNotLive,
+    sourceBackedOnly,
     isFetching: query.isFetching,
-    stale: effectiveData?.cache?.stale === true,
-    mixedLive: responseMixedLive,
+    stale: effectiveData?.cache?.stale === true || (noLiveMatches && visibleRows.some(row => row.cache_stale)),
+    mixedLive: responseMixedLive && !noLiveMatches,
     updated,
     liveReady,
     leadCount,
   })
-  const trustIsNotLive = overview || usingInstant || liveFailed || responseNotLive
 
   const showAreaPill =
     viewport != null &&
@@ -669,7 +725,7 @@ export default function App() {
         icon: 'offline',
         tone: 'danger',
         title: 'Live data unavailable',
-        message: 'Saved chargers are not live. Check the source before driving.',
+        message: 'Directory results are not live. Check the source before driving.',
         actionLabel: 'Try live again',
       }
     : usingInstant
@@ -677,7 +733,7 @@ export default function App() {
           icon: 'loading',
           tone: 'warn',
           title: 'Live check running',
-          message: 'Saved chargers are not live while we check.',
+          message: 'Directory results are not live while we check.',
         }
       : overview
         ? {
@@ -695,18 +751,18 @@ export default function App() {
               actionLabel: 'Open closest in Maps',
               actionHref: mapsUrl(firstRouteReady),
             }
-          : listRows.length > 0 && !query.isFetching && coverage?.mode !== 'degraded' && !effectiveData?.cache?.stale
+          : visibleRows.length > 0 && !query.isFetching && coverage?.mode !== 'degraded' && !effectiveData?.cache?.stale
             ? {
                 icon: 'verify',
                 tone: 'warn',
-                title: 'No confirmed live bay nearby',
+                title: showSaved ? 'No confirmed live bay in Saved' : 'No confirmed live bay nearby',
                 message: 'Check the provider before driving.',
               }
             : null
 
   const signIn = () => {
     const storage = browserStorage()
-    if (storage) writeSignedIn(storage, true)
+    if (!storage || !writeSignedIn(storage, true)) setSaveWarning(true)
     setSignedIn(true)
   }
   const updateSaved = (record: SavedCharger, save: boolean) => {
@@ -715,6 +771,7 @@ export default function App() {
       const rows = storage && !memoryOnly.current ? readSaved(storage) : saved
       const next = changeSaved(rows, record, save)
       if (storage) memoryOnly.current = !writeSaved(storage, next)
+      setSaveWarning(!storage || memoryOnly.current || !readSignedIn(storage))
       setSaved(next)
     }
     // Serialize competing tab writes where Web Locks are supported.
@@ -723,6 +780,7 @@ export default function App() {
   }
   const onSave = (station: Station) => {
     if (!signedIn) signIn()
+    if (showSaved && savedIds.has(station.id)) countRef.current?.focus()
     updateSaved({ id: station.id, name: station.name, city: station.city ?? null }, !signedIn || !savedIds.has(station.id))
   }
   const saveProps = {
@@ -735,9 +793,13 @@ export default function App() {
   if (showSaved && !signedIn) {
     body = (
       <div className="card p-5 text-center">
+        <p className="mb-3 text-sm text-fg-soft">Sign in to save chargers in this browser. No account is created.</p>
         <button
           type="button"
-          onClick={signIn}
+          onClick={() => {
+            signIn()
+            countRef.current?.focus()
+          }}
           className="min-h-11 rounded-xl bg-brand px-5 text-sm font-semibold text-brand-contrast transition-colors hover:bg-brand-strong"
         >
           Sign in
@@ -748,9 +810,13 @@ export default function App() {
     body = (
       <div className="card p-5 text-center">
         <p className="text-sm font-semibold text-fg">No saved chargers</p>
+        <p className="mt-1 text-xs text-muted">Choose Save on a charger to keep it in this browser.</p>
         <button
           type="button"
-          onClick={() => setShowSaved(false)}
+          onClick={() => {
+            setShowSaved(false)
+            countRef.current?.focus()
+          }}
           className="mt-3 min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong"
         >
           Show chargers
@@ -763,12 +829,13 @@ export default function App() {
         {!savedInResults.length && saved.length > savedMissing.length && (
           <div className="card p-4 text-sm">
             No saved chargers match these filters.
-            <button type="button" className="ml-2 min-h-11 underline" onClick={() => setFilters(DEFAULT_FILTERS)}>Clear filters</button>
+            <button type="button" className="ml-2 min-h-11 underline" onClick={() => recoverFilters(DEFAULT_FILTERS)}>Clear filters</button>
           </div>
         )}
         {savedInResults.length > 0 && (
           <StationList
             rows={savedInResults}
+            outsideIds={outsideIds}
             selectedId={selectedId}
             onSelect={onStationSelect}
             scrollRef={listRef}
@@ -785,10 +852,15 @@ export default function App() {
                 <li key={item.id} className="card p-4">
                   <p className="text-base font-semibold text-fg">{name}</p>
                   {item.city && <p className="mt-1 text-xs text-muted">{item.city}</p>}
-                  <p className="mt-1 text-xs text-muted">{savedAbsenceText(savedListing.data?.[item.id])}</p>
+                  <p className="mt-1 text-xs text-muted">
+                    {savedCatalogue.isFetching ? 'Checking the charger directory…' : savedAbsenceText(savedListing.data?.[item.id])}
+                  </p>
                   <button
                     type="button"
-                    onClick={() => updateSaved(item, false)}
+                    onClick={() => {
+                      countRef.current?.focus()
+                      updateSaved(item, false)
+                    }}
                     aria-label={`Remove ${name}`}
                     className="mt-3 min-h-11 rounded-xl border border-border bg-surface px-3 text-sm font-semibold text-fg-soft transition-colors hover:border-border-strong"
                   >
@@ -816,7 +888,10 @@ export default function App() {
         <p className="text-sm font-semibold text-fg">Couldn&apos;t reach the live source</p>
         <p className="mt-1 text-xs text-muted">{publicTransportErrorMessage(query.error)}</p>
         <motion.button
-          onClick={() => query.refetch()}
+          onClick={() => {
+            countRef.current?.focus()
+            void query.refetch()
+          }}
           whileTap={reduceMotion ? undefined : { scale: 0.96 }}
           transition={pressSpring}
           className="mt-3 min-h-11 rounded-xl bg-brand px-5 text-sm font-semibold text-brand-contrast transition-colors hover:bg-brand-strong"
@@ -839,9 +914,10 @@ export default function App() {
           {overview ? 'No chargers match these filters' : 'No charger nearby yet'}
         </p>
         <p className="mt-1 text-xs text-muted">
-          {overview
-            ? 'Change a filter to see more chargers.'
-            : 'Include saved chargers or search a wider area.'}
+          {filters.available
+            ? 'Open now requires live availability. Show all leads and Broaden price turn it off.'
+            : overview ? 'Change a filter or search another place.'
+            : 'Search a wider area or change a filter above.'}
         </p>
         <div className="mt-3 flex flex-wrap justify-center gap-2">
           {!overview && origin && (
@@ -849,6 +925,7 @@ export default function App() {
               onClick={() => {
                 claimSearchArea()
                 geo.cancel()
+                countRef.current?.focus()
                 const bbox = widerBoxAround(origin.coords, committedBbox)
                 setOverview(!isLiveBbox(bbox))
                 setCommittedBbox(bbox)
@@ -864,32 +941,35 @@ export default function App() {
           <motion.button
             // "available" must clear too: leads are never live-available, so leaving Open now
             // on would keep the list empty and strand the driver (found by qa_driver_readiness).
-            onClick={() => setFilters((f) => ({ ...f, leads: true, verified: false, parking: false, available: false }))}
+            disabled={filters.leads && !filters.verified && !filters.parking && !filters.available}
+            onClick={() => recoverFilters({ leads: true, verified: false, parking: false, available: false })}
             whileTap={reduceMotion ? undefined : { scale: 0.96 }}
             transition={pressSpring}
-            className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong"
+            className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong disabled:cursor-default disabled:opacity-50"
           >
             Show all leads
           </motion.button>
           <motion.button
             // Clear both the chosen tariff cap and live-only constraint for recovery.
-            onClick={() => setFilters((f) => ({ ...f, maxPrice: null, available: false }))}
+            disabled={filters.maxPrice === null && !filters.available}
+            onClick={() => recoverFilters({ maxPrice: null, available: false })}
+            whileTap={reduceMotion ? undefined : { scale: 0.96 }}
+            transition={pressSpring}
+            className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong disabled:cursor-default disabled:opacity-50"
+          >
+            Broaden price
+          </motion.button>
+          <motion.button
+            onClick={() => {
+              onSearchChange('')
+              searchRef.current?.focus()
+            }}
             whileTap={reduceMotion ? undefined : { scale: 0.96 }}
             transition={pressSpring}
             className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong"
           >
-            Broaden price
+            Search another place
           </motion.button>
-          {search && (
-            <motion.button
-              onClick={() => setSearch('')}
-              whileTap={reduceMotion ? undefined : { scale: 0.96 }}
-              transition={pressSpring}
-              className="min-h-11 rounded-xl border border-border bg-surface-2 px-4 text-xs font-semibold text-fg-soft transition-colors hover:border-border-strong"
-            >
-              Clear search
-            </motion.button>
-          )}
         </div>
       </motion.div>
     )
@@ -953,14 +1033,14 @@ export default function App() {
         </a>
         <p className="hidden text-sm text-muted md:block">Good stops. Less guesswork.</p>
         <div className="ml-auto flex items-center gap-2">
-          <VehicleControl />
+          <VehicleControl onCoverFinder={setFinderCovered} />
           <FeedbackButton theme={theme} />
           <IconButton label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'} onClick={toggle}>
             <ThemeIcon theme={theme} />
           </IconButton>
         </div>
       </header>
-      <nav className="region-nav glass" aria-label="Explore a region">
+      <nav inert={finderCovered} className="region-nav glass" aria-label="Explore a region">
         {regionShortcuts.map((item) => (
           <button type="button" key={item.label}
             aria-pressed={overview && region === item.label}
@@ -985,6 +1065,7 @@ export default function App() {
       <AnimatePresence>
         {showAreaPill && (
           <motion.button
+            inert={finderCovered}
             type="button"
             onClick={searchThisArea}
             initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: -8, scale: 0.96 }}
@@ -1012,6 +1093,9 @@ export default function App() {
 
       {/* The map popup is an enhancement. The panel always remains the accessible station path. */}
       <motion.section
+        inert={finderCovered}
+        role="main"
+        aria-label="Charger finder"
         className="discovery-panel bg-surface absolute z-20 flex min-h-0 flex-col overflow-hidden"
         initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 14 }}
         animate={{ opacity: 1, y: 0 }}
@@ -1032,12 +1116,12 @@ export default function App() {
                 transition={smoothSpring}
               >
                 <p className="discovery-title">Find your next charge<span className="text-mark">.</span></p>
-                <p className="discovery-intro">Free first. Cheap next. Always know what to check.</p>
+                <p className="discovery-intro">Nearby results prioritize live availability, then distance.</p>
               </motion.div>
             )}
           </AnimatePresence>
-          <div className="flex items-center gap-2">
-            <div className="min-w-0 flex-1"><SearchBar value={search} onChange={onSearchChange} onPlaceSelect={onPlaceSelect} /></div>
+          <div className="flex items-center gap-2" role="search" aria-label="Find chargers by place">
+            <div className="min-w-0 flex-1"><SearchBar ref={searchRef} value={search} onChange={onSearchChange} onPlaceSelect={onPlaceSelect} /></div>
             <IconButton label="Use my location" onClick={requestLocation}>
               <LocateFixed size={20} className={geo.status === 'locating' ? 'animate-pulse' : ''} />
             </IconButton>
@@ -1052,6 +1136,7 @@ export default function App() {
         <div
           ref={listRef}
           data-result-scroller
+          style={{ scrollPaddingTop: listOffsets.heading }}
           className="result-scroller relative min-h-0 flex-1 overflow-y-auto"
           onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 2)}
           // On a phone, reading down the list means the driver wants the list: raise the
@@ -1063,11 +1148,12 @@ export default function App() {
         >
           <div ref={headingRef} className="results-heading" data-scrolled={scrolled || undefined}>
             <div className="min-w-0">
-              <p className="text-xs text-muted" data-search-area>{showSaved ? 'Saved chargers' : placeLabel}</p>
-              <h1 className="mt-0.5 text-lg font-semibold">
+              <p className="line-clamp-2 text-xs text-muted [overflow-wrap:anywhere]" data-search-area>{showSaved ? 'Saved chargers' : placeLabel}</p>
+              <h1 ref={countRef} tabIndex={-1} aria-live="polite" aria-atomic="true" className="mt-0.5 text-lg font-semibold">
                 {showSaved && !signedIn ? 'Saved' : (
                   <>
-                    <CountSwap value={showSaved ? savedInResults.length + savedMissing.length : panelRows.length} className="tabular-nums" />{' '}
+                    <CountSwap value={showSaved ? visibleSavedCount : panelRows.length} className="tabular-nums" />{' '}
+                    {showSaved && visibleSavedCount < saved.length && `of ${saved.length} `}
                     {showSaved ? 'saved' : overview ? scopeLabel : 'nearby'}
                   </>
                 )}
@@ -1083,15 +1169,47 @@ export default function App() {
                 Saved
               </button>
               <ViewToggle expanded={fullList} onChange={setFullList} />
-              <IconButton label={overview ? 'Refresh known charger leads' : 'Refresh live data'} onClick={() => query.refetch()}>
+              <IconButton label={overview ? 'Refresh known charger leads' : 'Refresh live data'} onClick={() => {
+                void query.refetch()
+                if (savedCatalogue.isEnabled) void savedCatalogue.refetch()
+              }}>
                 <RefreshCw size={16} className={query.isFetching ? 'animate-spin' : ''} />
               </IconButton>
             </div>
           </div>
 
           <div ref={statusRef} className="discovery-status space-y-2">
+            {showSaved && savedCatalogue.isEnabled && (savedCatalogue.isError || savedCatalogue.isPaused) && (
+              <div role="status" className="flex items-center justify-between gap-2 text-xs text-muted">
+                <span>Some saved charger details are unavailable.</span>
+                <button type="button" className="min-h-11 shrink-0 font-semibold text-fg underline"
+                  onClick={() => {
+                    countRef.current?.focus()
+                    void savedCatalogue.refetch()
+                  }}>Retry saved chargers</button>
+              </div>
+            )}
+            {showSaved && savedInResults.length > 1 && (
+              <label className="flex items-center justify-between gap-2 text-xs font-medium text-fg-soft">
+                Sort saved chargers
+                <select
+                  className="min-h-11 rounded-xl border border-border-strong bg-surface px-2 font-semibold"
+                  value={newestFirst ? 'recent' : 'finder'}
+                  onChange={event => setNewestFirst(event.target.value === 'recent')}
+                >
+                  <option value="recent">Recently saved</option>
+                  <option value="finder">Finder order</option>
+                </select>
+              </label>
+            )}
+            {saveWarning && (
+              <p role="status" className="text-xs font-semibold text-check">
+                Browser storage is unavailable. Changes to Saved may be lost on reload.
+              </p>
+            )}
             {/* role=status: screen readers hear the auto-refresh happen (qa_realtime_refresh). */}
             <motion.div
+              hidden={!effectiveData || (showSaved && !visibleRows.length)}
               className="relative flex items-center gap-2 overflow-hidden rounded-lg px-0.5 py-0.5 text-xs"
               role="status"
               aria-live="polite"
@@ -1147,7 +1265,7 @@ export default function App() {
             </AnimatePresence>
             {overviewFailed && (
               <div role="status" className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-2 px-3 text-xs">
-                <span>{query.isPaused ? 'Offline.' : 'Refresh failed.'} Showing saved charger data.</span>
+                <span>{query.isPaused ? 'Offline.' : 'Refresh failed.'} Showing stored charger data.</span>
                 <button type="button" className="min-h-11 shrink-0 font-semibold underline" disabled={query.isFetching}
                   onClick={() => query.refetch()}>Retry refresh</button>
               </div>

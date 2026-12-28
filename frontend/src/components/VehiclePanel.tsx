@@ -142,9 +142,18 @@ export default function VehiclePanel({ onClose, callbackError }: { onClose: () =
   const reduce = Boolean(useReducedMotion())
   const [editing, setEditing] = useState(false)
   const close = useRef<HTMLButtonElement>(null)
-  useEffect(() => { close.current?.focus() }, [])
   useEffect(() => {
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); onClose() } }
+    if (!editing) close.current?.focus()
+  }, [editing])
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      // The desktop finder remains usable beside this drawer. Let its own
+      // popups, especially the native filter dialog, handle Escape first.
+      if (event.target instanceof Element && event.target.closest('dialog, [role="combobox"], [role="dialog"]:not(#vehicle-panel)')) return
+      event.preventDefault()
+      onClose()
+    }
     document.addEventListener('keydown', escape)
     return () => document.removeEventListener('keydown', escape)
   }, [onClose])

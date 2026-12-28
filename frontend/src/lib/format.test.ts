@@ -221,14 +221,14 @@ describe('statusTrustSummary', () => {
       liveReady: 0,
       leadCount: 1,
     })).toEqual({
-      label: 'Saved chargers · not live',
+      label: 'Charger directory · not live',
       badge: '1 leads · not live',
     })
   })
 
   it('never calls the national leads-only overview live', () => {
     expect(statusTrustSummary({ overview: true, sourceBackedOnly: false, isFetching: false, stale: false, updated: 'just now', liveReady: 0, leadCount: 913 })).toEqual({
-      label: 'Saved chargers · not live',
+      label: 'Charger directory · not live',
       badge: '913 leads · not live',
     })
   })
@@ -312,11 +312,11 @@ describe('statusTrustSummary', () => {
 
   it('never calls instant leads live while a nearby live request is pending or has failed', () => {
     expect(statusTrustSummary({ overview: false, sourceBackedOnly: true, isFetching: true, stale: false, updated: '', liveReady: 4, leadCount: 20 })).toEqual({
-      label: 'Saved chargers · not live',
+      label: 'Charger directory · not live',
       badge: '20 leads · not live',
     })
     expect(statusTrustSummary({ overview: false, sourceBackedOnly: true, isFetching: false, stale: false, updated: 'just now', liveReady: 4, leadCount: 20 })).toEqual({
-      label: 'Saved chargers · not live',
+      label: 'Charger directory · not live',
       badge: '20 leads · not live',
     })
   })

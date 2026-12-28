@@ -31,9 +31,9 @@ const data: MatrixResponse = {
 describe('location × source matrix', () => {
   it('labels every cell with its source and state for screen readers', () => {
     const markup = renderToStaticMarkup(<MatrixTable data={data} />)
-    expect(markup).toContain('aria-label="DGT registry: Listed"')
-    expect(markup).toContain('aria-label="OpenStreetMap: Unknown"')
-    expect(markup).toContain('aria-label="Repsol (price): Price only"')
+    expect(markup).toContain('aria-label="DGT registry: Listed at Repsol — Av. Test"')
+    expect(markup).toContain('aria-label="OpenStreetMap: Unknown at Repsol — Av. Test"')
+    expect(markup).toContain('aria-label="Repsol (price): Price only at Repsol — Av. Test"')
     expect(markup).toContain('Repsol — Av. Test')
   })
 

@@ -64,8 +64,9 @@ describe('compact station cards', () => {
 
   it('shows Sign in on a charger only when saving is offered, and Save after sign-in', () => {
     const guest = renderToStaticMarkup(<StationCard st={row()} animateIn={false} onSave={() => {}} />)
-    expect(guest).toContain('>Sign in<')
-    expect(guest).toContain('aria-label="Sign in for Example charger"')
+    expect(guest).toContain('>Sign in to save<')
+    expect(guest).toContain('aria-label="Sign in to save Example charger"')
+    expect(guest).toContain('Saved in this browser only. No account is created.')
     expect(guest).not.toContain('>Save<')
     const member = renderToStaticMarkup(<StationCard st={row()} animateIn={false} signedIn saved onSave={() => {}} />)
     expect(member).toContain('>Saved<')
@@ -77,6 +78,18 @@ describe('compact station cards', () => {
     const markup = renderToStaticMarkup(<StationCard st={row({ price_min: null })} animateIn={false} />)
     expect(markup).toContain('Unknown')
     expect(markup).not.toContain('>Free<')
+  })
+
+  it('keeps the Maps and Details actions but withholds a stale saved rate outside the area', () => {
+    const st = row({ pricing: [], price_min: 0.47, cache_stale: true, verification: { price_verified: true } })
+    const markup = renderToStaticMarkup(<StationCard st={st} outsideArea signedIn saved onSave={() => {}} />)
+    expect(markup).toContain('Outside current search area')
+    expect(markup).toContain('Unknown')
+    expect(markup).not.toContain('€0.47')
+    expect(markup).toContain('Open Example charger in Maps')
+    expect(markup).toContain('Source details for Example charger')
+    expect(markup).toContain('Remove Example charger')
+    expect(markup).not.toContain('role="button"')
   })
 
   it('uses the same source tariff on the list card and popup, with a named exact charger action', () => {

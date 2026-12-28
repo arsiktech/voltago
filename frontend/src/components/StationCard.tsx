@@ -1,6 +1,6 @@
 import { stationTitle } from '../lib/provider'
 import { stationSourceAction } from '../lib/stationSource'
-import { Component, lazy, memo, Suspense, useState, type ReactNode } from 'react'
+import { Component, lazy, memo, Suspense, useId, useRef, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   ChevronDown,
@@ -165,7 +165,7 @@ function AvailabilityRow({ st }: { st: Station }) {
             style={{ color: (a.available as number) > 0 ? 'var(--go)' : 'var(--muted)' }}
           >
             {(a.available as number) > 0 ? <span className="live-dot" /> : <Dot color="var(--muted)" />}
-            <LiveNumber value={a.available as number} /> free
+            <LiveNumber value={a.available as number} /> available
           </span>
           {occupied > 0 && (
             <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--check)' }}>
@@ -199,6 +199,7 @@ function StationCardBase({
   animateIn = true,
   signedIn = false,
   saved = false,
+  outsideArea = false,
   onSave,
 }: {
   st: Station
@@ -208,10 +209,13 @@ function StationCardBase({
   animateIn?: boolean
   signedIn?: boolean
   saved?: boolean
+  outsideArea?: boolean
   onSave?: (station: Station) => void
 }) {
   const reduceMotion = useReducedMotion()
   const [open, setOpen] = useState(false)
+  const detailsRef = useRef<HTMLButtonElement>(null)
+  const detailsId = useId()
   const cautions = cardCautions(st)
   const caution = cautions[0]
   const tier = sourceTier(st)
@@ -222,8 +226,10 @@ function StationCardBase({
   const googleMaps = googleMapsLink(st)
   const formattedPrice = priceText(st)
   const priceInfo = stationPrice(st)
-  const price = formattedPrice === '—' ? priceInfo.value : formattedPrice
-  const unit = priceUnit(st)
+  const staleSavedPrice = outsideArea && st.cache_stale
+  const price = staleSavedPrice ? 'Unknown' : formattedPrice === '—' ? priceInfo.value : formattedPrice
+  const unit = staleSavedPrice ? '' : priceUnit(st)
+  const saveAction = outsideArea ? 'Remove' : saved ? 'Saved' : 'Save'
   const actionClass =
     'inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand'
   const primaryActionClass = `${actionClass} flex-1 bg-brand text-brand-contrast hover:bg-brand-strong`
@@ -261,6 +267,13 @@ function StationCardBase({
 
   return (
     <motion.article
+      aria-labelledby={`${detailsId}-title`}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !open || event.defaultPrevented) return
+        event.stopPropagation()
+        setOpen(false)
+        detailsRef.current?.focus()
+      }}
       initial={animateIn ? (reduceMotion ? { opacity: 0 } : { opacity: 0, y: 8 }) : false}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.24, delay: Math.min(index, 8) * 0.035, ease: [0.2, 0, 0, 1] }}
@@ -271,22 +284,27 @@ function StationCardBase({
           : undefined
       }
     >
+      {outsideArea && (
+        <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold text-fg-soft">
+          <MapPin size={14} aria-hidden="true" /> Outside current search area
+        </p>
+      )}
       <div
-        role="button"
+        role={outsideArea ? undefined : 'button'}
         aria-current={selected ? 'true' : undefined}
-        tabIndex={0}
-        onClick={() => onSelect?.(st.id)}
-        onKeyDown={(e) => {
+        tabIndex={outsideArea ? undefined : 0}
+        onClick={outsideArea ? undefined : () => onSelect?.(st.id)}
+        onKeyDown={outsideArea ? undefined : (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             onSelect?.(st.id)
           }
         }}
-        className="relative z-10 cursor-pointer rounded-lg focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand"
+        className={`relative z-10 rounded-lg focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand ${outsideArea ? '' : 'cursor-pointer'}`}
       >
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
-            <h3 className="[overflow-wrap:anywhere] text-base font-semibold leading-snug text-fg">
+            <h3 id={`${detailsId}-title`} className="[overflow-wrap:anywhere] text-base font-semibold leading-snug text-fg">
               {stationTitle(st)}
             </h3>
             {(st.city || st.address) && (
@@ -296,7 +314,7 @@ function StationCardBase({
             )}
           </div>
           <div className="max-w-[44%] flex-none text-right">
-            <span className="block text-[11px] font-medium text-muted">{priceInfo.label}</span>
+            <span className="block text-[11px] font-medium text-muted">{staleSavedPrice ? 'Charging price' : priceInfo.label}</span>
             <span className="relative mt-0.5 inline-grid min-h-7 overflow-hidden align-baseline">
               <AnimatePresence initial={false} mode="popLayout">
                 <motion.span
@@ -312,7 +330,9 @@ function StationCardBase({
               </AnimatePresence>
             </span>
             {unit && <span className="block text-[11px] leading-snug text-muted">{unit}</span>}
-            {(windowInfo || priceInfo.notes.length > 0) && <span className="mt-1 block text-[11px] leading-snug text-muted">Conditions apply</span>}
+            {(windowInfo || priceInfo.notes.length > 0) && (
+              <span className="mt-1 block text-[11px] leading-snug text-muted">{windowInfo?.hint ?? 'Conditions apply'}</span>
+            )}
           </div>
         </div>
 
@@ -347,7 +367,7 @@ function StationCardBase({
             </motion.span>
           )}
           {st.distance_km != null && st.drive_eta_min_est == null && <span data-distance={distanceText(st.distance_km)}><Fact icon={Navigation}>{distanceText(st.distance_km)}</Fact></span>}
-          {st.distance_km == null && (
+          {st.distance_km == null && !outsideArea && (
             <motion.span custom={0} variants={staggerList(Boolean(reduceMotion), 4)}>
               <Fact icon={Navigation}>Locate to see ETA</Fact>
             </motion.span>
@@ -379,23 +399,20 @@ function StationCardBase({
           <button
             type="button"
             data-save-charger={st.id}
-            aria-pressed={signedIn ? saved : undefined}
-            aria-label={signedIn ? `${saved ? 'Saved' : 'Save'} ${stationTitle(st)}` : `Sign in for ${stationTitle(st)}`}
+            aria-pressed={signedIn && !outsideArea ? saved : undefined}
+            aria-label={`${signedIn ? saveAction : 'Sign in to save'} ${stationTitle(st)}`}
+            aria-description={saved && signedIn ? 'Activate to remove from Saved.' : 'Saved in this browser only. No account is created.'}
+            title={saved && signedIn ? 'Remove from Saved' : 'Save in this browser only. No account is created.'}
             onClick={event => { if (event.detail <= 1) onSave(st) }}
             className={`${secondaryActionClass} aria-pressed:border-brand aria-pressed:bg-brand aria-pressed:text-brand-contrast`}
           >
-            {signedIn ? (saved ? 'Saved' : 'Save') : 'Sign in'}
+            {signedIn ? saveAction : 'Sign in to save'}
           </button>
         )}
         <motion.button
+          ref={detailsRef}
           onClick={() => setOpen((v) => !v)}
-          onKeyDown={(e) => {
-            // Escape collapses the disclosure, focus stays on the trigger (a11y contract).
-            if (e.key === 'Escape' && open) {
-              e.stopPropagation()
-              setOpen(false)
-            }
-          }}
+          aria-controls={open ? detailsId : undefined}
           aria-expanded={open}
           aria-label={`Source details for ${stationTitle(st)}`}
           whileTap={reduceMotion ? undefined : { scale: 0.96 }}
@@ -428,6 +445,7 @@ function StationCardBase({
       <AnimatePresence initial={false}>
         {open && (
           <motion.div
+            id={detailsId}
             initial={reduceMotion ? { opacity: 0 } : { height: 0, opacity: 0 }}
             animate={reduceMotion ? { opacity: 1 } : { height: 'auto', opacity: 1 }}
             exit={

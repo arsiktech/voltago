@@ -1,14 +1,14 @@
 # Volta SPA — DOM contract cheat-sheet (for QA scripts)
 
-Selector/flow map of the React SPA (frontend/src), updated 2026-10-02 for the
-discovery layout and adjustable charging-price filter. If a selector here drifts from the code, the code wins — update
+Selector/flow map of the React SPA (frontend/src), updated 2026-12-28 for the
+finder, Saved and source coverage. If a selector here drifts from the code, the code wins — update
 this file in the same change.
 
 ## Shell / layout
 - App mounts in `#root`. The map is a **backdrop enhancement**: `div[aria-hidden="true"]`
   wrapping the MapLibre canvas (`.maplibregl-canvas`). The list panel is the primary surface.
-- Main results panel: `section.discovery-panel`, with an opaque theme surface.
-  Mobile: a sheet starting at 58dvh, capped to retain at least 300px for search and controls. Desktop (≥768px): a left column, with
+- The opaque `section.discovery-panel` is the main landmark, named `Charger finder`.
+  Mobile: a sheet starting at 58dvh, reserving 352px when height allows. Active filters raise it by 48px. Desktop (≥768px): a left column, with
   width controlled by `--discovery-width`. `.discovery-map` occupies its own adjacent
   canvas area; camera fitting never includes area hidden under the results.
 - Header: `header.app-header`, brand home link `a[aria-label="Volta Go home"]`, decorative
@@ -36,7 +36,7 @@ this file in the same change.
 - `h1` — `"<N> public chargers"`, `"<N> free chargers"`, or
   `"<N> chargers ≤ €0.NN/kWh"` in national overview mode; `"<N> nearby"` in live mode.
   The count is in a `span.tabular-nums`.
-- Mode label (`[data-search-area]`): `Explore Spain` | `Near you` | `Near <place>`.
+- Mode labels in `[data-search-area]` include `Explore chargers`, `Near you`, `Near <place>` and `Saved chargers`.
 - Icon buttons (all `button[aria-label]`): `Use my location`, `Refresh known charger leads` (overview) / `Refresh live data` (nearby).
   Theme controls live in the app header: `Switch to dark mode` / `Switch to light mode`.
 
@@ -45,7 +45,9 @@ this file in the same change.
 - Header `button.ev-header-control`, visible name beginning `Your EV`, opens the
   nonmodal `aside#vehicle-panel[role="dialog"][aria-labelledby="vehicle-panel-title"]`.
   Station search and details remain usable behind the desktop drawer. `Close your EV`
-  or Escape closes it and restores focus to the header control.
+  or Escape closes it and restores focus to the header control. An open filters
+  dialog takes Escape first. On phones the finder and region controls are inert
+  while covered by the drawer. Entering the editor focuses its first field.
 - Empty state offers `Connect your car` when live linking is configured,
   `Enter manually` and an explicitly labeled `Explore an example`. Missing live
   setup never produces fake connected data; manual entries persist in this browser,
@@ -74,18 +76,22 @@ this file in the same change.
   `role="combobox"`, `aria-autocomplete="list"`, `aria-expanded`, `aria-controls` (set to the
   dropdown id only while it is shown), `aria-activedescendant` (set to the active option id
   while an item is highlighted). `placeholder="Search a city or address"`.
-- Clear: `button[aria-label="Clear search"]` (only when text present).
+- Clearing with `button[aria-label="Clear search"]` returns focus to the box.
 - Pressing `/` outside a text field or dialog focuses the search input.
-- Geocode dropdown: `ul[role="listbox"][aria-label="Home area suggestions"]` containing
+- Geocode dropdown: `ul[role="listbox"][aria-label="Place suggestions"]` containing
   `li[role="option"][aria-selected]` rows (each with a `MapPin` icon, place name, and label);
   appears while the input is focused, value ≥3 chars, and results/loading/error state exists.
-  Non-option status rows (plain `li`, no `role="option"`) render `Searching…`,
-  `Place search is unavailable. Try again.`, or `No matching home area found.` Arrow
+  A sibling status announces loading, offline, error or no match. Enter retries
+  a failed lookup. The keyboard selection scrolls into view inside the list. Arrow
   Up/Down move `aria-activedescendant` through the options, Enter picks the active (or first)
   result only while suggestions are open, and Escape dismisses without selecting.
   Further typing or Arrow Up/Down reopens suggestions. Picking a row keeps that place's name in the box, closes the suggestions, flies the map and enters live mode.
   Changing the query clears prior-query suggestions immediately; pending results cannot
   send Enter to a previous city.
+- The same combobox on `/matrix` has the visible label `Address or place`.
+  It keeps the chosen full label. `Retry coverage` repeats the selected area.
+  A cell names its source, state and location. Selecting it reveals the detail
+  heading. Escape closes the detail and returns focus to the cell.
 
 ## Filters
 - `div[role="group"][aria-label="Filters"]` has two visible quick price controls:
@@ -120,7 +126,8 @@ this file in the same change.
   closes the modal and returns focus to the actual opener. Tab and Shift+Tab stay
   inside the open dialog.
 - Changed boolean constraints are counted on All filters, including Leads switched off.
-  A numeric price cap counts as one changed filter. `Clear all filters` restores
+  Each changed setting in `.filter-summary` has a `Remove <name> filter` button
+  that leaves other constraints intact. A numeric price cap counts as one changed filter. `Clear all filters` restores
   No limit and all six boolean defaults; it is disabled inside the dialog when unchanged.
 - `scripts/qa_browser_harness.js` provides real `openFilters`, `openPriceFilters`,
   `setMaxPrice`, `closeFilters`, and `setFilter` interactions. `setMaxPrice` uses native
@@ -142,7 +149,7 @@ Spirii tariffs are not ingested or displayed by this integration.
 disclosures and fresh-to-stale behavior on desktop and touch-emulated mobile
 using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
 
-- Trust status: `Saved chargers · not live` for saved leads, `Cached chargers · not live`
+- Trust status: `Charger directory · not live` for directory leads, `Cached chargers · not live`
   for stale data, or `Live · updated …` / `Refreshing…` for live requests. Count badge
   `.badge` with `"N live · M leads"`.
 - CoverageBanner: `div[role="status"]` titled `Limited live coverage` or `Showing cached data`
@@ -158,10 +165,25 @@ using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
 - Coverage warnings use complete, bounded driver-facing copy. Raw transport diagnostics
   are not rendered, and a generic no-live hint does not duplicate a coverage warning.
 
+## Saved
+
+- `Sign in to save <station>` stores a browser-local choice. Storage failure
+  displays a warning. A filtered total shows how many of the saves remain.
+- Multiple saved results offer `Sort saved chargers`. Recently saved is the
+  default. Finder order follows the filtered list, with nearer results first
+  within each nearby evidence tier.
+  This changes presentation only. The stored order stays independent.
+- A saved charger outside the selected area keeps its card, Maps, Details and
+  Remove actions. `Outside current search area` identifies it. It cannot grant
+  live status, change the finder, create a map pin or become the closest route.
+  Active filters still apply. The card uses the existing summary when present.
+  Only missing IDs go to `/api/saved-chargers` in batches of up to 25, with no
+  coordinates. Missing catalogue rows keep the listing notice and Remove.
+
 ## Station list (virtualized)
 - Scroll container: `[data-result-scroller]` inside the panel (the dialog scrolls separately). Items are absolutely
   positioned (translateY) — **only on-screen cards exist in the DOM** (@tanstack/react-virtual).
-- Card wrapper: `[data-station="<id>"]` → `article.card`.
+- Each `[data-station="<id>"]` contains a named `article.card`. Its list item exposes the position and full set size.
 - Card select target: `div[role="button"][tabindex="0"]` (Enter/Space selects); the selected
   target has `aria-current="true"`. Filtering it away clears selection even if recovery
   later restores the same row.
@@ -176,13 +198,13 @@ using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
 - Price: `Charging price` for verified or missing prices, `Source price` for a
   published tariff awaiting verification, and large `span` `Free`, `€0.NN` or `Unknown`,
   with `/kWh` for energy rates or `/hour` for published hourly rates. Conditional
-  tariff text is retained when no simple rate is available. Conditional prices say
-  `Conditions apply`; full fees and conditions are in Details. Hourly rates never
+  tariff text is retained when no simple rate is available. A short hint explains unavailable hours or an inactive window.
+  Full fees and conditions are in Details. Hourly rates never
   become energy prices or unconditional Free.
 - Availability row: exactly one visible `[data-availability="live"]` or
   `[data-availability="not-live"]` per card.
   Read its individual facts; whole-card textContent joins adjacent layout blocks without
-  spaces. LIVE cards contain spans `N free`, `M in use`, `K out`, `T ports`, `up to X kW`.
+  spaces. LIVE cards contain spans `N available`, `M in use`, `K out`, `T ports`, `up to X kW`.
   Leads show `Not live` (+ `T ports` when known). Unknown live: `Live · status unknown`.
 - Route fact: `Locate to see ETA` without coordinates, otherwise distance and optional
   drive estimate. `[data-distance]` holds the formatted distance without duplicating it.
@@ -194,7 +216,8 @@ using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
 - Actions: `a` `Open in Maps` (Google/Apple maps href), optional `a` `Open <source name>`
   or `Start/check <provider name>` for an exact charger/start page, both
   `target="_blank" rel="noopener noreferrer"`; visible `Details` button with
-  `aria-label="Source details for <station title>"` and `aria-expanded`.
+  `aria-label="Source details for <station title>"` and `aria-expanded`. Escape from within
+  the disclosure returns focus to its button.
   The API's `station_source` supplies the named exact action independently of general
   provenance. Saved responses can use an existing exact station URL. Generic provider
   homepages, map overviews and datasets never become charger actions. Broader evidence
@@ -215,9 +238,9 @@ using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
   the selected inventory. Missing quantities stay unspecified. `Source photos`
   contains captions and user-initiated source-page links. Automatic image loading
   still requires that exact image's `display_rights_approved=true`.
-- Empty state: `.card` with `No chargers match these filters` or `Nothing in view here` +
-  decorative `.empty-state-visual` SVG + recovery buttons `Show all leads`, `Broaden price`,
-  (`Clear search` when a query is set).
+- Empty results offer `Search wider area` when nearby, `Show all leads`,
+  `Broaden price` and `Search another place`. Filter actions are disabled
+  when they would change nothing. Search another place clears and focuses the input.
 
 ## Footer
 - `button.agent-connect`, named `Copy AI prompt`
@@ -229,7 +252,7 @@ using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
   for another copy and never claims the AI is connected.
 - If clipboard access fails, an inline read-only `textarea` named `AI setup prompt`
   exposes the complete text for manual copying, selecting it on focus. The button
-  can retry copying. The prompt includes the remote MCP URL, transport, authentication,
+  can retry copying. Escape or Close dismisses the fallback. The prompt includes the remote MCP URL, transport, authentication,
   Claude Code command, tool names and setup guidance for the receiving AI.
 - `button[aria-controls="data-honesty-panel"]` `Data honesty`, with `aria-expanded`. It is
   pinned below the result scroller, never after the last card: focusing an item at the end

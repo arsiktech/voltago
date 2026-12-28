@@ -30,6 +30,8 @@ const current = {
 };
 const unknown = { ...station, id: "audit-unknown", name: "UITest unknown price", price_min: null, detail_snapshot: "unavailable", lat: 41.381 };
 const outage = { ...station, id: "audit-outage", name: "UITest outage", status: "OUT_OF_SERVICE", lat: 41.382 };
+const island = { ...current, id: "island", name: "UITest island", lat: 39.58, lon: 2.55,
+  price_min: 0.47, current_price_min: 0.47, pricing: [], price_window_status: null };
 const place = (name) => name === "Paris"
   ? { name, label: "Paris, France", lat: 48.85, lon: 2.35, bbox: { latitude_sw: 48.8, latitude_ne: 48.9, longitude_sw: 2.3, longitude_ne: 2.4 } }
   : { name: "Barcelona", label: "Barcelona, Spain", lat: 41.38, lon: 2.18, bbox: { latitude_sw: 41.3, latitude_ne: 41.5, longitude_sw: 2.05, longitude_ne: 2.25 } };
@@ -60,7 +62,7 @@ async function run(browser, width, theme) {
   await page.route("**/api/**", route => {
     const url = new URL(route.request().url());
     const payload = url.pathname === "/api/chargers"
-      ? { stations: [], leads: [station, unknown, outage, current], cache: { stale: false }, meta: { truncated: true, coverage: { mode: "directory" } } }
+      ? { stations: [], leads: [station, unknown, outage, current, island], cache: { stale: false }, meta: { truncated: true, coverage: { mode: "directory" } } }
       : url.pathname === "/api/geocode" ? { results: [place(url.searchParams.get("q"))] }
       : {};
     return url.pathname === "/api/station" ? route.abort("failed") : route.fulfill({ json: payload });
@@ -77,6 +79,15 @@ async function run(browser, width, theme) {
     touch: navigator.maxTouchPoints, coarse: matchMedia("(pointer:coarse)").matches, hidden: document.hidden,
   }));
   assert(!arrival.hidden);
+  const islandCard = page.locator('[data-station="island"]');
+  assert.equal(await islandCard.count(), 0);
+  assert(!(await page.evaluate(() => window.pinText.includes("€0.47"))), "Mainland cannot paint a Balearic rate");
+  await page.getByRole("button", { name: "Balearic Islands" }).click();
+  await islandCard.waitFor();
+  await page.waitForFunction(() => window.pinText.includes("€0.47"));
+  await page.getByRole("button", { name: "Mainland" }).click();
+  await card.waitFor();
+  await islandCard.waitFor({ state: "detached" });
   if (mobile) {
     assert(arrival.touch > 0 && arrival.coarse);
     assert(arrival.top > 480 && arrival.top < 500);
@@ -151,6 +162,36 @@ async function run(browser, width, theme) {
   assert(metrics.pinText.includes("€0.22") && metrics.pinText.includes("3.6 kW"));
   assert(!metrics.pinText.includes("€0.14"), "The inactive rate belongs in Details only");
   assert(!metrics.pinText.some(text => /Wall outlet|connector unspecified/.test(text)));
+  const ev = page.getByRole("dialog", { name: "Your EV" });
+  await page.getByRole("button", { name: "Your EV" }).click();
+  const closeEV = ev.getByRole("button", { name: "Close your EV" });
+  await closeEV.waitFor();
+  await closeEV.press("/");
+  assert(await closeEV.evaluate(el => el === document.activeElement), "Search cannot steal drawer focus");
+  if (mobile) {
+    // Playwright role selectors can still locate inert nodes. Check actual
+    // browser focus and Chromium's accessibility tree.
+    await page.locator('input[role="combobox"]').focus();
+    assert(await closeEV.evaluate(el => el === document.activeElement));
+    const cdp = await context.newCDPSession(page);
+    const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+    assert(!nodes.some(node => !node.ignored && node.role.value === "combobox"));
+    await cdp.detach();
+  } else {
+    const filters = page.getByRole("button", { name: /^All filters/ });
+    await filters.click();
+    await page.keyboard.press("Escape");
+    assert(await filters.evaluate(el => el === document.activeElement));
+    assert(await ev.isVisible(), "Escape closes only the active filter dialog");
+  }
+  await ev.getByRole("button", { name: "Enter manually" }).press("Enter");
+  assert(await ev.getByLabel("Car name").evaluate(el => el === document.activeElement));
+  await ev.getByLabel("Battery (%)").fill("63");
+  await ev.getByRole("button", { name: "Save readings" }).press("Enter");
+  await ev.getByRole("button", { name: "Edit readings" }).waitFor();
+  assert(await closeEV.evaluate(el => el === document.activeElement));
+  await closeEV.press("Escape");
+  await page.locator(".discovery-panel:not([inert])").waitFor();
   // The deliberate failed detail request is expected; JavaScript errors are not.
   const unexpected = unexpectedBrowserErrors(logs, { allowServiceWorkerRegistrationBlocked: true }).filter(line => !/Failed to load resource: net::ERR_FAILED/.test(line));
   assert.deepEqual(unexpected, []);

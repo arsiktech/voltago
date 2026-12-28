@@ -126,7 +126,7 @@ async function main() {
   if (state.modeLabel !== "Explore chargers") {
     failures.push(`mode label did not explain data state: "${state.modeLabel}"`);
   }
-  if (!/Saved chargers · not live|Refreshing known chargers/i.test(state.liveStatus)) {
+  if (!/Charger directory · not live|Refreshing known chargers/i.test(state.liveStatus)) {
     failures.push(`overview trust status row missing/unexplained: "${state.liveStatus}"`);
   }
   if (!/\d+ leads · not live/.test(state.countBadge)) failures.push(`overview not-live count badge missing: "${state.countBadge}"`);

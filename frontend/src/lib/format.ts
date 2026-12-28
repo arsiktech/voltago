@@ -35,7 +35,9 @@ export function finderPrice(st: Station): number | null {
     if (st.cache_stale) return null
     if (st.current_price_min !== undefined) amount = st.current_price_min
     else if (status?.current_price_min !== undefined) amount = status.current_price_min
-    else if (status?.is_currently_within_standard === false) return null
+    // A compact or older response can omit both current amounts. Its minimum
+    // alone is no evidence that the window is open.
+    else if (status?.is_currently_within_standard !== true || st.pricing.some(w => w.hours_unpublished)) return null
   }
   if (!knownAmount(amount)) return null
   return amount === 0 || (st.price_currency || 'EUR').toUpperCase() === 'EUR' ? amount : null
@@ -713,6 +715,7 @@ export interface TariffWindowInfo {
   label: string
   /** True when the cheap/free window applies right now. */
   currentlyCheap: boolean
+  hint: string
 }
 
 export interface StatusTrustSummary {
@@ -775,7 +778,7 @@ export function statusTrustSummary(args: {
   // In nearby mode the instant intelligence layer remains visible while live data loads and
   // after a live-source failure. Its cards are useful backups, but they have no live authority.
   if (sourceBackedOnly) {
-    return { label: 'Saved chargers · not live', badge: `${leadCount} leads · not live` }
+    return { label: 'Charger directory · not live', badge: `${leadCount} leads · not live` }
   }
   if (isFetching) {
     return {
@@ -783,7 +786,7 @@ export function statusTrustSummary(args: {
       badge: overview ? `${leadCount} leads · not live` : `${liveReady} live · ${leadCount} leads`,
     }
   }
-  if (overview) return { label: 'Saved chargers · not live', badge: `${leadCount} leads · not live` }
+  if (overview) return { label: 'Charger directory · not live', badge: `${leadCount} leads · not live` }
   return {
     label: updated ? `Live · updated ${updated}` : 'Live',
     badge: `${liveReady} live · ${leadCount} leads`,
@@ -800,9 +803,23 @@ export function tariffWindow(st: Station): TariffWindowInfo | null {
   const timeBound = windows.some((w) => w.valid_from || w.valid_until || w.days || w.hours_unpublished)
   if (!timeBound) return null
   const status = st.price_window_status
-  const label = status?.label || st.price_label
-  if (!label) return null
-  return { label, currentlyCheap: !st.cache_stale && status?.is_currently_within_standard === true }
+  const unpublished = windows.some(w => w.hours_unpublished)
+  const currentlyCheap = !st.cache_stale && status?.is_currently_within_standard === true &&
+    (!unpublished || finderPrice(st) !== null)
+  const hint = unpublished ? 'Hours not published'
+    : st.cache_stale || status?.is_currently_within_standard == null ? 'Check price hours'
+    : currentlyCheap || finderPrice(st) !== null ? 'Conditions apply' : 'Outside price window'
+  return { label: status?.label || st.price_label || hint, currentlyCheap, hint }
+}
+
+/** Qualify the offer even when a popup shows the source's original tariff text. */
+export function tariffWindowText(st: Station): string | null {
+  const window = tariffWindow(st)
+  if (!window) return null
+  if (st.cache_stale || st.price_window_status?.is_currently_within_standard == null) {
+    return `Price window unconfirmed: ${window.label}`
+  }
+  return `${window.currentlyCheap ? 'Current price window' : 'Price window, not active now'}: ${window.label}`
 }
 
 /** Honest, readable city/province label — fixes ALL-CAPS source values (e.g. "BARCELONA"). */

@@ -10,7 +10,7 @@
  *    aria-pressed toggle chips (and the documented default pressed states), and the
  *    icon buttons (Use my location / context-aware Refresh / theme switch).
  *  - Station card content is readable in the AX tree: station name (h3 heading), price,
- *    availability ("Not live" for leads / "N free" live), a route fact, and the card's
+ *    availability ("Not live" for leads / "N available" live), a route fact, and the card's
  *    select target (div[role=button]) exposes those facts through name-from-content
  *    (replaces the old shell's per-card aria-label with Price/Parking/Source facts).
  *  - Per-card actions are exposed with STATION-SPECIFIC accessible names, like the old
@@ -164,7 +164,7 @@ async function main() {
             tier: card.querySelector("[data-source-tier]")?.getAttribute("data-source-tier") || "",
             pill: card.querySelector(".pill") ? compactText(card.querySelector(".pill").textContent) : "",
             pillReason: card.querySelector(".pill") ? card.querySelector(".pill").getAttribute("title") || "" : "",
-            availability: (cardText.match(/(\d+ free|Not live|Live · status unknown)/) || [""])[0],
+            availability: (cardText.match(/(\d+ available|Not live|Live · status unknown)/) || [""])[0],
             routeFact: (cardText.match(/(Locate to see ETA|\d+(?:[.,]\d+)?\s*k?m · \d+\s?(?:min|h))/) || [""])[0],
             hasMapsLink: Boolean(mapsLink),
             hasSourceLink: Boolean(sourceLink),
@@ -249,7 +249,7 @@ async function main() {
     const fc = dom.firstCard;
     if (!fc.name) failures.push("first station has no visible h3 name");
     if (!fc.price) failures.push("first station card has no price (Free / €0.NN)");
-    if (!fc.availability) failures.push("first card misses availability facts (Not live / N free)");
+    if (!fc.availability) failures.push("first card misses availability facts (Not live / N available)");
     if (!fc.routeFact) failures.push("first card misses route fact (Locate to see ETA / km · min drive)");
     // Provenance facts (the old shell's Proof:/Source: lines): tier badge + decision pill.
     if (!fc.tier) failures.push("first card misses source-tier badge (Live/Official/Directory/Community)");
@@ -323,13 +323,13 @@ async function main() {
   }
 
   // --- Status / trust surface ---------------------------------------------------------
-  if (!/(Saved chargers · not live|Refreshing known chargers)/.test(dom.liveStatusText)) {
+  if (!/(Charger directory · not live|Refreshing known chargers)/.test(dom.liveStatusText)) {
     failures.push(`overview trust status row text is empty or drifted: "${dom.liveStatusText}"`);
   }
   if (!/\d+ leads · not live/.test(dom.liveStatusText)) {
     failures.push(`overview not-live count badge missing from status row: "${dom.liveStatusText}"`);
   }
-  if (!findAx(nodes, { name: /^(Saved chargers · not live|Refreshing known chargers…)$/ })) {
+  if (!findAx(nodes, { name: /^(Charger directory · not live|Refreshing known chargers…)$/ })) {
     failures.push("AX tree missing overview trust status text");
   }
   if (!findAx(nodes, { name: /^\d+ leads · not live$/ })) {
