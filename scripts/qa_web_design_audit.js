@@ -151,6 +151,36 @@ async function run(browser, width, theme) {
   assert(metrics.pinText.includes("€0.22") && metrics.pinText.includes("3.6 kW"));
   assert(!metrics.pinText.includes("€0.14"), "The inactive rate belongs in Details only");
   assert(!metrics.pinText.some(text => /Wall outlet|connector unspecified/.test(text)));
+  const ev = page.getByRole("dialog", { name: "Your EV" });
+  await page.getByRole("button", { name: "Your EV" }).click();
+  const closeEV = ev.getByRole("button", { name: "Close your EV" });
+  await closeEV.waitFor();
+  await closeEV.press("/");
+  assert(await closeEV.evaluate(el => el === document.activeElement), "Search cannot steal drawer focus");
+  if (mobile) {
+    // Playwright role selectors can still locate inert nodes. Check actual
+    // browser focus and Chromium's accessibility tree.
+    await page.locator('input[role="combobox"]').focus();
+    assert(await closeEV.evaluate(el => el === document.activeElement));
+    const cdp = await context.newCDPSession(page);
+    const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+    assert(!nodes.some(node => !node.ignored && node.role.value === "combobox"));
+    await cdp.detach();
+  } else {
+    const filters = page.getByRole("button", { name: /^All filters/ });
+    await filters.click();
+    await page.keyboard.press("Escape");
+    assert(await filters.evaluate(el => el === document.activeElement));
+    assert(await ev.isVisible(), "Escape closes only the active filter dialog");
+  }
+  await ev.getByRole("button", { name: "Enter manually" }).press("Enter");
+  assert(await ev.getByLabel("Car name").evaluate(el => el === document.activeElement));
+  await ev.getByLabel("Battery (%)").fill("63");
+  await ev.getByRole("button", { name: "Save readings" }).press("Enter");
+  await ev.getByRole("button", { name: "Edit readings" }).waitFor();
+  assert(await closeEV.evaluate(el => el === document.activeElement));
+  await closeEV.press("Escape");
+  await page.locator(".discovery-panel:not([inert])").waitFor();
   // The deliberate failed detail request is expected; JavaScript errors are not.
   const unexpected = unexpectedBrowserErrors(logs, { allowServiceWorkerRegistrationBlocked: true }).filter(line => !/Failed to load resource: net::ERR_FAILED/.test(line));
   assert.deepEqual(unexpected, []);

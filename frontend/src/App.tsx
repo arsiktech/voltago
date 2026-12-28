@@ -376,6 +376,7 @@ export default function App() {
   const [search, setSearch] = useState('')
   const searchRef = useRef<HTMLInputElement>(null)
   const [showSaved, setShowSaved] = useState(false)
+  const [finderCovered, setFinderCovered] = useState(false)
   const [signedIn, setSignedIn] = useState(() => {
     const storage = browserStorage()
     return storage ? readSignedIn(storage) : false
@@ -993,14 +994,14 @@ export default function App() {
         </a>
         <p className="hidden text-sm text-muted md:block">Good stops. Less guesswork.</p>
         <div className="ml-auto flex items-center gap-2">
-          <VehicleControl />
+          <VehicleControl onCoverFinder={setFinderCovered} />
           <FeedbackButton theme={theme} />
           <IconButton label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'} onClick={toggle}>
             <ThemeIcon theme={theme} />
           </IconButton>
         </div>
       </header>
-      <nav className="region-nav glass" aria-label="Explore a region">
+      <nav inert={finderCovered} className="region-nav glass" aria-label="Explore a region">
         {regionShortcuts.map((item) => (
           <button type="button" key={item.label}
             aria-pressed={overview && region === item.label}
@@ -1025,6 +1026,7 @@ export default function App() {
       <AnimatePresence>
         {showAreaPill && (
           <motion.button
+            inert={finderCovered}
             type="button"
             onClick={searchThisArea}
             initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: -8, scale: 0.96 }}
@@ -1052,6 +1054,7 @@ export default function App() {
 
       {/* The map popup is an enhancement. The panel always remains the accessible station path. */}
       <motion.section
+        inert={finderCovered}
         role="main"
         aria-label="Charger finder"
         className="discovery-panel bg-surface absolute z-20 flex min-h-0 flex-col overflow-hidden"
