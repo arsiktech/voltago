@@ -28,14 +28,17 @@ import seedLeadsRaw from '../../../data/seed_leads.json?raw'
 const FORBIDDEN_TARIFF_TOKEN_RE =
   /(?:€|£|\$|\beur\b|\/kwh|\/h\b|\bfree\b|\bgratis\b|gratu[iï]t|tarif|c[eè]ntim|\bpago\b|pagament|\bcheap\b|\bpaid\b|off-peak|m[ií]nimo|minimo|subscription|fee=no)/i
 
+const HTML_ENTITIES: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#x27;': "'",
+  '&#39;': "'",
+}
+
 function decodeEntities(text: string): string {
-  return text
-    .replaceAll('&amp;', '&')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&#x27;', "'")
-    .replaceAll('&#39;', "'")
+  return text.replace(/&(?:amp|lt|gt|quot|#x27|#39);/g, (entity) => HTML_ENTITIES[entity] ?? entity)
 }
 
 /** Extract visible text nodes plus every title and aria-label attribute from rendered markup. */
