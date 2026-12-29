@@ -2,9 +2,14 @@ import { Component, Suspense, lazy, useCallback, useEffect, useLayoutEffect, use
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { ChevronDown, LocateFixed, Moon, RefreshCw, Search, Sun, ArrowUpRight, List, Map as MapIcon } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
-import { chargerListingQueryOptions, publicTransportErrorMessage, useChargers } from './lib/api'
+import { chargerListingQueryOptions, chargersQueryKey, publicTransportErrorMessage, useChargers } from './lib/api'
 import { discoveryRows, readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
-import { isFreshnessStaleForMode, projectStationForStaleDisplay, useFreshnessState } from './lib/staleFreshness'
+import {
+  isQueryStaleForMode,
+  projectStationRowForDisplay,
+  useFreshnessState,
+  type FreshnessMode,
+} from './lib/staleFreshness'
 import { boxAround, containsCoordinate, isLiveBbox, normalizeBbox, widerBoxAround } from './lib/geo'
 import {
   DEFAULT_FILTERS,
@@ -375,7 +380,10 @@ export default function App() {
     const timer = setTimeout(() => setRequestMaxPrice(filters.maxPrice), 250)
     return () => clearTimeout(timer)
   }, [filters.maxPrice])
-  const requestFilters = { ...filters, maxPrice: requestMaxPrice }
+  const requestFilters = useMemo(
+    () => ({ ...filters, maxPrice: requestMaxPrice }),
+    [filters, requestMaxPrice],
+  )
   const [search, setSearch] = useState('')
   const searchRef = useRef<HTMLInputElement>(null)
   const [showSaved, setShowSaved] = useState(false)
@@ -431,31 +439,47 @@ export default function App() {
 
   // Keep the one privacy-safe offline catalogue observed independently of GPS
   // and viewport queries. Those queries are deliberately never persisted by SW.
-  const catalogue = useChargers({
-    filters: DEFAULT_FILTERS, overview: true, compact: true, bbox: REGIONS[0].bbox,
-  })
-  const inventory = useChargers({
-    filters: DEFAULT_FILTERS, overview: true, compact: true,
-    bbox: committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox,
-  })
-  const query = useChargers({
-    filters: requestFilters,
-    coords: overview ? null : origin?.coords,
-    bbox: overview ? (committedBbox ?? viewport?.bbox) : committedBbox,
-    overview,
-    compact: overview,
-  })
+  const catalogueQueryArgs = useMemo(
+    () => ({ filters: DEFAULT_FILTERS, overview: true, compact: true, bbox: REGIONS[0].bbox }),
+    [],
+  )
+  const inventoryQueryArgs = useMemo(
+    () => ({
+      filters: DEFAULT_FILTERS,
+      overview: true,
+      compact: true,
+      bbox: committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox,
+    }),
+    [committedBbox, viewport],
+  )
+  const primaryQueryArgs = useMemo(
+    () => ({
+      filters: requestFilters,
+      coords: overview ? null : origin?.coords,
+      bbox: overview ? (committedBbox ?? viewport?.bbox) : committedBbox,
+      overview,
+      compact: overview,
+    }),
+    [requestFilters, overview, origin, committedBbox, viewport],
+  )
+  const instantQueryArgs = useMemo(
+    () => ({
+      filters: requestFilters,
+      bbox: committedBbox,
+      overview: true,
+      compact: true,
+      enabled: !overview,
+    }),
+    [requestFilters, committedBbox, overview],
+  )
+  const catalogue = useChargers(catalogueQueryArgs)
+  const inventory = useChargers(inventoryQueryArgs)
+  const query = useChargers(primaryQueryArgs)
   // Intelligence-first render: in live mode a parallel leads-only overview query (no live
   // fetch — served from the cached intel DB, ~instant) paints source-backed leads while the
   // bounded live-source fetch runs. Swapped in place when live data arrives;
   // leads are honestly labeled "Not live" throughout.
-  const instant = useChargers({
-    filters: requestFilters,
-    bbox: committedBbox,
-    overview: true,
-    compact: true,
-    enabled: !overview,
-  })
+  const instant = useChargers(instantQueryArgs)
   const data = query.data
   const { data: effectiveData, usingInstant, liveFailed } = useMemo(
     () =>
@@ -544,17 +568,57 @@ export default function App() {
   }
 
   const freshness = useFreshnessState()
-  const staleActive = isFreshnessStaleForMode(freshness, overview ? 'overview' : 'live', effectiveData)
+  const primaryMode: FreshnessMode = overview ? 'overview' : 'live'
+  const primaryQueryKey = useMemo(() => chargersQueryKey(primaryQueryArgs), [primaryQueryArgs])
+  const inventoryQueryKey = useMemo(() => chargersQueryKey(inventoryQueryArgs), [inventoryQueryArgs])
+  const instantQueryKey = useMemo(() => chargersQueryKey(instantQueryArgs), [instantQueryArgs])
+  const catalogueQueryKey = useMemo(() => chargersQueryKey(catalogueQueryArgs), [catalogueQueryArgs])
+
+  const effectiveSource =
+    effectiveData && effectiveData === query.data
+      ? { mode: primaryMode, key: primaryQueryKey, result: query }
+      : effectiveData && effectiveData === instant.data
+        ? { mode: 'overview' as const, key: instantQueryKey, result: instant }
+        : effectiveData && effectiveData === inventory.data
+          ? { mode: 'overview' as const, key: inventoryQueryKey, result: inventory }
+          : effectiveData && effectiveData === catalogue.data
+            ? { mode: 'overview' as const, key: catalogueQueryKey, result: catalogue }
+            : { mode: primaryMode, key: primaryQueryKey, result: query }
+
+  const staleActive =
+    isQueryStaleForMode(freshness, primaryMode, primaryQueryKey, effectiveData, {
+      isPlaceholderData: query.isPlaceholderData,
+      dataUpdatedAt: query.dataUpdatedAt,
+      isError: query.isError,
+      isPaused: query.isPaused,
+      failureCount: query.failureCount,
+    }) ||
+    (effectiveSource.result !== query &&
+      isQueryStaleForMode(freshness, effectiveSource.mode, effectiveSource.key, effectiveData, {
+        isPlaceholderData: effectiveSource.result.isPlaceholderData,
+        dataUpdatedAt: effectiveSource.result.dataUpdatedAt,
+        isError: effectiveSource.result.isError,
+        isPaused: effectiveSource.result.isPaused,
+        failureCount: effectiveSource.result.failureCount,
+      }))
+
+  const inventoryStaleActive =
+    staleActive ||
+    isQueryStaleForMode(freshness, 'overview', inventoryQueryKey, inventory.data, {
+      isPlaceholderData: inventory.isPlaceholderData,
+      dataUpdatedAt: inventory.dataUpdatedAt,
+      isError: inventory.isError,
+      isPaused: inventory.isPaused,
+      failureCount: inventory.failureCount,
+    })
 
   const projectRow = useCallback(
-    (st: Station): Station => {
-      if (staleActive) return projectStationForStaleDisplay(st)
-      // In healthy mixed-live responses, retain fresh rows untouched while projecting
-      // individual stale live-source fallback rows through the same allowlist boundary.
-      if (!st.lead && st.cache_stale === true) return projectStationForStaleDisplay(st)
-      return st
-    },
+    (st: Station): Station => projectStationRowForDisplay(st, staleActive),
     [staleActive],
+  )
+  const projectInventoryRow = useCallback(
+    (st: Station): Station => projectStationRowForDisplay(st, inventoryStaleActive),
+    [inventoryStaleActive],
   )
 
   const rawAllRows: Station[] = useMemo(
@@ -579,8 +643,8 @@ export default function App() {
     [allRows, filters],
   )
   const inventoryLeads = useMemo(
-    () => (inventory.data?.leads || []).map(projectRow),
-    [inventory.data, projectRow],
+    () => (inventory.data?.leads || []).map(projectInventoryRow),
+    [inventory.data, projectInventoryRow],
   )
   const mapRows = useMemo(() => discoveryRows(inventoryLeads, allRows)
     .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && passesFilters(st, filters, '') && isMapLocationVerified(st)),

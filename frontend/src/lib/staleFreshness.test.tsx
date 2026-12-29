@@ -3,14 +3,16 @@ import { CancelledError, QueryClient, QueryClientProvider, QueryObserver, online
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChargersResponse, Station } from '../types'
 import { chargersQueryKey, chargersQueryOptions, stationDetailsQueryOptions, TransportError } from './api'
-import { DEFAULT_FILTERS, hasLiveStatus, hasVerifiedPrice, isRouteReady, passesFilters, statusTrustSummary } from './format'
+import { DEFAULT_FILTERS, hasLiveStatus, hasVerifiedPrice, isParkingRisk, isRouteReady, passesFilters, privateAccess, statusTrustSummary } from './format'
 import {
   createFreshnessStore,
   isCancelledQueryError,
   isFreshnessStaleForMode,
   isHealthyMixedLiveResponse,
+  isQueryStaleForMode,
   isResponseGloballyStale,
   projectStationForStaleDisplay,
+  projectStationRowForDisplay,
   STALE_FRESHNESS_MESSAGE,
 } from './staleFreshness'
 import { mapPinPreview, parkingText, stationPrice } from './stationPresentation'
@@ -136,12 +138,195 @@ describe('allowlist stale projection — all 167 real shipped stations', () => {
       expect(mapPinPreview(projected)).toBeNull()
       expect(stationPrice(projected)).toEqual({ label: 'Charging price', value: 'Unavailable', notes: [] })
       expect(parkingText(projected)).toBe('Verify on site')
+      // P1-3: Easy parking risk & private/customer access warnings remain identical online vs stale.
+      expect(isParkingRisk(projected)).toBe(isParkingRisk(rawStation))
+      expect(privateAccess(projected)).toEqual(privateAccess(rawStation))
+      expect(passesFilters(projected, { ...DEFAULT_FILTERS, parking: true }, '')).toBe(
+        passesFilters(rawStation, { ...DEFAULT_FILTERS, parking: true }, ''),
+      )
       expect(passesFilters(projected, { ...DEFAULT_FILTERS, maxPrice: 0 }, '')).toBe(false)
       expect(passesFilters(projected, { ...DEFAULT_FILTERS, maxPrice: 0.5 }, '')).toBe(false)
       expect(passesFilters(projected, { ...DEFAULT_FILTERS, available: true }, '')).toBe(false)
       expect(chargingEstimate(vehicle, 80, projected, Date.parse('2026-10-20T10:00:00Z')).cost).toBeNull()
     }
     client.clear()
+  })
+
+  it('P1-3: preserves Easy parking exclusion on paid/metered stations and Customers only warning on retail/customer parking', () => {
+    const estab = ALL_REAL_STATIONS.find((s) => s.parking?.kind === 'paid_or_metered' && /estabanell/i.test(s.name))
+    const retail = ALL_REAL_STATIONS.find((s) => s.parking?.kind === 'retail_parking')
+    const decathlon = ALL_REAL_STATIONS.find((s) => /decathlon/i.test(s.name) && /lleida/i.test(`${s.name} ${s.city || ''}`))
+    expect(estab, 'expected Estabanell paid/metered record in shipped data').toBeDefined()
+    expect(retail, 'expected retail_parking record in shipped data').toBeDefined()
+    expect(decathlon, 'expected Decathlon Lleida record in shipped data').toBeDefined()
+
+    const projectedEstab = projectStationForStaleDisplay(estab!)
+    expect(isParkingRisk(projectedEstab)).toBe(true)
+    expect(passesFilters(projectedEstab, { ...DEFAULT_FILTERS, parking: true }, '')).toBe(false)
+    expect(projectedEstab.parking).toEqual({ kind: 'paid_or_metered', paid: true })
+    expect(projectedEstab.parking?.note).toBeUndefined()
+    expect(projectedEstab.parking_claim).toBeUndefined()
+
+    const projectedRetail = projectStationForStaleDisplay(retail!)
+    expect(privateAccess(projectedRetail)?.short).toBe('Customers only')
+    const retailCardHtml = renderToStaticMarkup(<StationCard st={projectedRetail} animateIn={false} />)
+    expect(retailCardHtml).toContain('Customers only')
+    assertZeroTariffLeaks(retailCardHtml, 'retail_parking stale card')
+
+    // Server enriches Decathlon Lleida with retail_parking at runtime; verify Customers only survives stale projection.
+    const serverEnrichedDecathlon: Station = {
+      ...decathlon!,
+      parking: { kind: 'retail_parking', paid: false, label: 'Retail/customer parking', note: 'Free for shoppers' },
+    }
+    const projectedDecathlon = projectStationForStaleDisplay(serverEnrichedDecathlon)
+    expect(privateAccess(projectedDecathlon)?.short).toBe('Customers only')
+    const cardHtml = renderToStaticMarkup(<StationCard st={projectedDecathlon} animateIn={false} />)
+    expect(cardHtml).toContain('Customers only')
+    assertZeroTariffLeaks(cardHtml, 'Decathlon Lleida stale card')
+  })
+
+  it('P1-4: neutralizes adversarial embedded tariff/price/free/paid-parking claims in allowlisted fields', () => {
+    const adversarial: Station = {
+      id: 'adv:mercat',
+      name: 'Mercat – Càrrega gratuïta',
+      operator: 'Parking gratis 2 h',
+      owner: { name: 'FreeCharge €0.10/kWh' },
+      raw: { operator: 'Parking gratis 2 h' },
+      city: 'Barcelona',
+      address: 'Pl. del Mercat 1 (parking gratis)',
+      lat: 41.39,
+      lon: 2.17,
+      lead: true,
+      max_power_kw: 50,
+      connector_labels: ['CCS2 €0.21/kWh', 'Free 22kW plug'],
+      connectors: [
+        {
+          connector_id: 'free-port',
+          label: 'CCS2 €0.21/kWh',
+          type: 'CCS2 €0.21/kWh',
+          power_kw: 50,
+          count: 2,
+          price: '€0.21/kWh',
+        },
+      ],
+      source_url: 'https://example.com/station/mercat',
+      primary_source: {
+        name: 'Paid parking €3/h',
+        url: 'https://example.com/station/mercat',
+        kind: 'station_page',
+        attribution: 'Paid parking €3/h',
+      },
+      sources: [
+        {
+          name: 'Paid parking €3/h',
+          url: 'https://example.com/station/mercat',
+          license: 'CC BY 4.0',
+          attribution: 'Paid parking €3/h',
+        },
+        {
+          name: 'Free note',
+          url: 'https://example.com/station/mercat-2',
+          license: 'CC BY 4.0',
+          attribution: 'Complimentary charging for shoppers',
+        },
+        {
+          name: 'QA source',
+          url: 'https://example.com/source',
+          license: 'CC BY 4.0',
+          attribution: 'QA attribution',
+        },
+      ],
+    }
+
+    const projected = projectStationForStaleDisplay(adversarial)
+    expect(projected.name).toBe('Mercat')
+    expect(projected.operator).toBeUndefined()
+    expect(projected.owner).toBeUndefined()
+    expect(projected.raw).toBeUndefined()
+    expect(projected.address).toBe('Pl. del Mercat 1')
+    expect(projected.connector_labels).toEqual(['CCS2'])
+    expect(projected.connectors).toEqual([{ type: 'CCS2', label: 'CCS2', power_kw: 50, count: 2 }])
+    expect(projected.sources?.[0]?.attribution).toBeUndefined()
+    expect(projected.sources?.[1]?.attribution).toBeUndefined()
+    expect(projected.sources?.[2]?.attribution).toBe('QA attribution')
+
+    // Name composed solely of tariff/paid-parking prose falls back to neutral "Charging station".
+    const purelyTariff = projectStationForStaleDisplay({
+      ...adversarial,
+      id: 'adv:empty-name',
+      name: 'Paid parking €3/h',
+    })
+    expect(purelyTariff.name).toBe('Charging station')
+
+    const surfaces: Array<[string, string]> = [
+      ['StationCard', renderToStaticMarkup(<StationCard st={projected} animateIn={false} />)],
+      ['StationDetails', renderToStaticMarkup(<StationDetails st={projected} />)],
+      ['StationConditions', renderToStaticMarkup(<StationConditions st={projected} />)],
+      ['SourceProvenance', renderToStaticMarkup(<SourceProvenance st={projected} />)],
+      ['DecisionPill', renderToStaticMarkup(<DecisionPill st={projected} />)],
+    ]
+    for (const [component, markup] of surfaces) {
+      assertZeroTariffLeaks(markup, `adversarial (${component})`)
+      expect(markup).not.toContain('Parking gratis 2 h')
+      expect(markup).not.toContain('Paid parking')
+      expect(markup).not.toContain('Complimentary')
+      expect(markup).not.toContain('free-port')
+      expect(markup).not.toContain('€0.21')
+      expect(markup).not.toContain('€3/h')
+    }
+    expect(surfaces[0][1]).toContain('Mercat')
+    expect(surfaces[0][1]).toContain('2 × CCS2 · 50 kW')
+    expect(surfaces[1][1]).toContain('Attribution: QA attribution')
+  })
+
+  it('P1-5: projects explicitly stale leads (lead: true, cache_stale: true) inside healthy mixed_live responses', () => {
+    const freshLive: Station = {
+      id: 'live-fresh',
+      name: 'Fresh Live Station',
+      lat: 39.47,
+      lon: -0.37,
+      lead: false,
+      cache_stale: false,
+      price_min: 0.25,
+      available: 1,
+      total_evse: 2,
+      verification: { live_verified: true, price_verified: true, level: 'live' },
+      decision: { level: 'go', label: 'Go now', reason: 'Live bay free' },
+    }
+    const staleLead: Station = {
+      id: 'lead-stale-free',
+      name: 'Stale Free Lead',
+      lat: 39.48,
+      lon: -0.38,
+      lead: true,
+      cache_stale: true,
+      price_min: 0,
+      is_free: true,
+      verification: { price_verified: true, location_verified: true, level: 'directory' },
+      decision: { level: 'check', label: 'Check first', reason: 'Reported free' },
+    }
+    const staleLive: Station = {
+      ...freshLive,
+      id: 'live-stale-free',
+      cache_stale: true,
+      price_min: 0,
+      is_free: true,
+    }
+
+    const projectedFresh = projectStationRowForDisplay(freshLive, false)
+    const projectedLead = projectStationRowForDisplay(staleLead, false)
+    const projectedStaleLive = projectStationRowForDisplay(staleLive, false)
+
+    // Fresh live stays intact while BOTH stale lead and stale live fail closed.
+    expect(projectedFresh.stale_projected).toBeUndefined()
+    expect(stationPrice(projectedFresh).value).toBe('€0.25 /kWh')
+    expect(projectedLead.stale_projected).toBe(true)
+    expect(stationPrice(projectedLead)).toEqual({ label: 'Charging price', value: 'Unavailable', notes: [] })
+    expect(passesFilters(projectedLead, { ...DEFAULT_FILTERS, maxPrice: 0 }, '')).toBe(false)
+    expect(passesFilters(projectedLead, { ...DEFAULT_FILTERS, maxPrice: 0.18 }, '')).toBe(false)
+    expect(mapPinPreview(projectedLead)).toBeNull()
+    expect(projectedStaleLive.stale_projected).toBe(true)
+    expect(passesFilters(projectedStaleLive, { ...DEFAULT_FILTERS, maxPrice: 0 }, '')).toBe(false)
   })
 
   it('strips multilingual tariff prose from every free-text field while keeping structural allowlisted facts', () => {
@@ -253,7 +438,6 @@ describe('allowlist stale projection — all 167 real shipped stations', () => {
     expect(projected.distance_km).toBe(1.4)
     expect(projected.max_power_kw).toBe(50)
     expect(projected.connectors?.[0]).toEqual({
-      connector_id: 'c-1',
       label: 'CCS2',
       type: 'CCS2',
       power_kw: 50,
@@ -267,6 +451,7 @@ describe('allowlist stale projection — all 167 real shipped stations', () => {
     expect(cardHtml).toContain('data-save-charger="bcn:multilingual"')
     expect(detailsHtml).toContain('Attribution: Ajuntament de Barcelona / Endolla')
     expect(detailsHtml).toContain('CC BY 4.0')
+    expect(detailsHtml).not.toContain('Port c-1')
     expect(detailsHtml).not.toContain('agree on price')
   })
 })
@@ -441,7 +626,7 @@ describe('freshness store — outage, offline, mixed_live, cancellation & recove
     )
     assertZeroTariffLeaks(offlineDetailsHtml, 'open StationDetails on offline transition')
     expect(decodeEntities(offlineDetailsHtml)).toContain(STALE_FRESHNESS_MESSAGE)
-    expect(offlineDetailsHtml).toContain('Attribution: Endolla')
+    expect(offlineDetailsHtml).toContain('Attribution: Ajuntament de Barcelona / Endolla')
     expect(offlineDetailsHtml).not.toContain('≈ €3.30')
 
     // Return online: stays stale until a fresh 200 response completes!
@@ -611,6 +796,162 @@ describe('freshness store — outage, offline, mixed_live, cancellation & recove
     expect(store.getSnapshot().snapshotInvalidated).toBe(true)
     expect(isFreshnessStaleForMode(store.getSnapshot(), 'live')).toBe(true)
     expect(isFreshnessStaleForMode(store.getSnapshot(), 'overview')).toBe(true)
+
+    store.destroy()
+    client.clear()
+  })
+
+  it('P1-1A: keeps pre-outage Free cache masked across No-limit recovery until Free itself gets a fresh post-recovery 200', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const store = createFreshnessStore(client)
+    const freeArgs = { filters: { ...DEFAULT_FILTERS, maxPrice: 0 }, overview: false }
+    const freeFastArgs = { filters: { ...DEFAULT_FILTERS, maxPrice: 0, fast: true }, overview: false }
+    const allArgs = { filters: DEFAULT_FILTERS, overview: false }
+    const overviewArgs = { filters: DEFAULT_FILTERS, overview: true, compact: true }
+    const freeKey = chargersQueryKey(freeArgs)
+    const allKey = chargersQueryKey(allArgs)
+
+    // 1) Prime Free with a live Free / Go now response.
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => healthyResponse() })))
+    await client.fetchQuery(chargersQueryOptions(freeArgs))
+    expect(isQueryStaleForMode(store.getSnapshot(), 'live', freeKey)).toBe(false)
+
+    // 2) Enable Fast -> 503 outage in live mode.
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })))
+    await expect(client.fetchQuery(chargersQueryOptions(freeFastArgs))).rejects.toMatchObject({ kind: 'http', status: 503 })
+    expect(store.getSnapshot().outageModes.has('live')).toBe(true)
+
+    // Unrelated overview 200 must NEVER clear live outage or lower live watermark.
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ stations: [], leads: [], cache: { hit: false } }) })))
+    await client.fetchQuery(chargersQueryOptions(overviewArgs))
+    expect(store.getSnapshot().outageModes.has('live')).toBe(true)
+    expect(isQueryStaleForMode(store.getSnapshot(), 'live', freeKey)).toBe(true)
+
+    // 3) Clear Free and refresh No limit with €0.55 (200) -> clears global live outage for allKey only.
+    const paidResponse = healthyResponse({
+      stations: [{ ...healthyResponse().stations[0], id: 'paid-1', price_min: 0.55, is_free: false }],
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => paidResponse })))
+    await client.fetchQuery(chargersQueryOptions(allArgs))
+    expect(store.getSnapshot().outageModes.has('live')).toBe(false)
+    expect(isQueryStaleForMode(store.getSnapshot(), 'live', allKey, paidResponse)).toBe(false)
+
+    // 4) Revisit cached pre-outage Free query while its refetch has NOT completed yet.
+    const freeState = client.getQueryState(freeKey)
+    expect(freeState?.isInvalidated).toBe(true)
+    expect(isQueryStaleForMode(store.getSnapshot(), 'live', freeKey, freeState?.data as ChargersResponse, {
+      dataUpdatedAt: freeState?.dataUpdatedAt,
+      isPlaceholderData: false,
+    })).toBe(true)
+
+    // 5) Once Free itself completes a post-recovery 200, it unmasks cleanly.
+    const emptyFree: ChargersResponse = { stations: [], leads: [], cache: { hit: false, stale: false, fresh_live_authority: true } }
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => emptyFree })))
+    await client.fetchQuery({ ...chargersQueryOptions(freeArgs), staleTime: 0 })
+    const refreshedFreeState = client.getQueryState(freeKey)
+    expect(isQueryStaleForMode(store.getSnapshot(), 'live', freeKey, emptyFree, {
+      dataUpdatedAt: refreshedFreeState?.dataUpdatedAt,
+      isPlaceholderData: false,
+    })).toBe(false)
+
+    store.destroy()
+    client.clear()
+  })
+
+  it('P1-1B: keeps pre-409 overview query stale even after an unrelated overview 200 succeeds', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const store = createFreshnessStore(client)
+    const mainlandArgs = { filters: DEFAULT_FILTERS, overview: true, compact: true, bbox: { south: 36, west: -9.5, north: 43.8, east: 3.4 } }
+    const balearicArgs = { filters: DEFAULT_FILTERS, overview: true, compact: true, bbox: { south: 38.6, west: 1.1, north: 40.2, east: 4.4 } }
+    const mainlandKey = chargersQueryKey(mainlandArgs)
+    const balearicKey = chargersQueryKey(balearicArgs)
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ stations: [], leads: [{ id: 'm-1', name: 'Mainland Free', lat: 40, lon: -3, lead: true, price_min: 0, is_free: true }], cache: { hit: false } }) })))
+    await client.fetchQuery(chargersQueryOptions(mainlandArgs))
+    expect(isQueryStaleForMode(store.getSnapshot(), 'overview', mainlandKey)).toBe(false)
+
+    // Trigger 409 snapshot conflict on /api/station.
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 409 })))
+    await expect(client.fetchQuery(stationDetailsQueryOptions('m-1', 'snap-old'))).rejects.toMatchObject({ kind: 'http', status: 409 })
+    expect(store.getSnapshot().snapshotInvalidated).toBe(true)
+
+    // Unrelated Balearic overview 200 lands: Balearic is fresh, but Mainland MUST stay stale until Mainland itself refetches!
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ stations: [], leads: [], cache: { hit: false } }) })))
+    await client.fetchQuery(chargersQueryOptions(balearicArgs))
+    expect(isQueryStaleForMode(store.getSnapshot(), 'overview', balearicKey)).toBe(false)
+    expect(isQueryStaleForMode(store.getSnapshot(), 'overview', mainlandKey)).toBe(true)
+
+    // Mainland receives its own post-409 200 -> now fresh.
+    await client.fetchQuery({ ...chargersQueryOptions(mainlandArgs), staleTime: 0 })
+    expect(isQueryStaleForMode(store.getSnapshot(), 'overview', mainlandKey)).toBe(false)
+
+    store.destroy()
+    client.clear()
+  })
+
+  it.each(['503', 'stale-200'] as const)('P1-2: keeps overview inventory stale on %s after reconnect even when live mode recovers with 200', async (overviewOutcome) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const store = createFreshnessStore(client)
+    const liveArgs = { filters: DEFAULT_FILTERS, overview: false, bbox: { south: 39.4, west: -0.45, north: 39.55, east: -0.3 } }
+    const inventoryArgs = { filters: DEFAULT_FILTERS, overview: true, compact: true, bbox: { south: 39.4, west: -0.45, north: 39.55, east: -0.3 } }
+    const liveKey = chargersQueryKey(liveArgs)
+    const inventoryKey = chargersQueryKey(inventoryArgs)
+
+    const freeLead: Station = {
+      id: 'inv-free',
+      name: 'Overview Free Lead',
+      lat: 39.47,
+      lon: -0.377,
+      lead: true,
+      price_min: 0,
+      is_free: true,
+      verification: { location_verified: true, price_verified: true, level: 'official' },
+    }
+    const paidLive = healthyResponse({
+      stations: [{ ...healthyResponse().stations[0], id: 'live-paid', price_min: 0.39, is_free: false }],
+    })
+
+    // 1) Prime both live (€0.39) and overview inventory (verified Free lead).
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => (url.includes('overview=true') ? { stations: [], leads: [freeLead], cache: { hit: false } } : paidLive),
+    })))
+    await client.fetchQuery(chargersQueryOptions(inventoryArgs))
+    await client.fetchQuery(chargersQueryOptions(liveArgs))
+
+    // 2) Go offline, then reconnect.
+    onlineManager.setOnline(false)
+    expect(isQueryStaleForMode(store.getSnapshot(), 'overview', inventoryKey)).toBe(true)
+    onlineManager.setOnline(true)
+
+    // 3) Live recovers with fresh 200; overview returns 503 OR late stale 200 (cache.stale: true).
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes('overview=true')) {
+        if (overviewOutcome === '503') return { ok: false, status: 503 }
+        return { ok: true, status: 200, json: async () => ({ stations: [], leads: [freeLead], cache: { hit: true, stale: true } }) }
+      }
+      return { ok: true, status: 200, json: async () => paidLive }
+    }))
+    await client.fetchQuery({ ...chargersQueryOptions(liveArgs), staleTime: 0 })
+    if (overviewOutcome === '503') {
+      await expect(client.fetchQuery({ ...chargersQueryOptions(inventoryArgs), staleTime: 0 })).rejects.toMatchObject({ kind: 'http', status: 503 })
+    } else {
+      await client.fetchQuery({ ...chargersQueryOptions(inventoryArgs), staleTime: 0 })
+    }
+
+    // Live is fresh, while overview inventory MUST stay stale so Free map pin is suppressed!
+    expect(isQueryStaleForMode(store.getSnapshot(), 'live', liveKey, paidLive)).toBe(false)
+    const invState = client.getQueryState(inventoryKey)
+    const invStale = isQueryStaleForMode(store.getSnapshot(), 'overview', inventoryKey, invState?.data as ChargersResponse, {
+      dataUpdatedAt: invState?.dataUpdatedAt,
+      isError: invState?.status === 'error',
+      failureCount: invState?.fetchFailureCount,
+    })
+    expect(invStale).toBe(true)
+    const projectedLead = projectStationRowForDisplay(freeLead, invStale)
+    expect(passesFilters(projectedLead, { ...DEFAULT_FILTERS, maxPrice: 0 }, '')).toBe(false)
+    expect(mapPinPreview(projectedLead)).toBeNull()
 
     store.destroy()
     client.clear()
