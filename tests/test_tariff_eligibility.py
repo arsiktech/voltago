@@ -514,5 +514,274 @@ class MonotonicSiteAccessRestrictionsTests(unittest.TestCase):
             self.assertIn("non_kwh_unit:kwp", vrow["resolved_tariff"]["exclusion_reasons"])
 
 
+class BreakerFixRound1RegressionTests(unittest.TestCase):
+    """Fail-before / pass-after regressions covering all 6 P1 blocker classes."""
+
+    def test_p1_1_preserves_full_float_precision_for_thresholds_and_conflicts(self) -> None:
+        # €0.25001 must stay confirmed_paid (> 0.25) and trigger conflict (> 0.02) over OSM €0.23.
+        reve = make_mapareve_row(elements=[{"price_components": [{"type": "ENERGY", "price": 0.25001}]}])
+        self.assertEqual(reve["price_min"], 0.25001)
+        self.assertEqual(reve["price_claim_type"], "confirmed_paid")
+        self.assertFalse(reve["is_cheap"])
+        self.assertEqual(reve["resolved_tariff"]["price_min"], 0.25001)
+
+        osm = make_osm_row(price_min=0.23, tags={"fee": "yes", "charge": "0.23 EUR/kWh", "access": "yes"})
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                merged = ing.dedupe([copy.deepcopy(osm), copy.deepcopy(reve)] if reverse else [copy.deepcopy(reve), copy.deepcopy(osm)])
+                self.assertEqual(len(merged), 1)
+                row = merged[0]
+                self.assertEqual(row["price_min"], 0.25001)
+                self.assertEqual(row["price_claim_type"], "confirmed_paid")
+                self.assertFalse(row["is_cheap"])
+                self.assertIn("claim_conflict", row)
+                self.assertEqual(row["resolved_tariff"]["price_min"], 0.25001)
+
+        # €0.00001 must stay confirmed_cheap (never rounded down to confirmed_free 0.0).
+        tiny = make_mapareve_row(elements=[{"price_components": [{"type": "ENERGY", "price": 0.00001}]}])
+        self.assertEqual(tiny["price_min"], 0.00001)
+        self.assertFalse(tiny["is_free"])
+        self.assertEqual(tiny["price_claim_type"], "confirmed_cheap")
+        self.assertEqual(tiny["resolved_tariff"]["price_min"], 0.00001)
+
+    def test_p1_2a_restricted_evse_never_supplies_eligible_public_reference_price(self) -> None:
+        def two_evse_row(evse_list):
+            row = {
+                "id": "mixed-evse", "name": "Mixed Site", "address": "Calle Valois 1", "postal_code": "38400",
+                "coordinates": {"latitude": str(LAT), "longitude": str(LON)}, "status": "AVAILABLE",
+                "total_evse": len(evse_list), "owner": {"name": "Public Operator SA"}, "evses": evse_list,
+            }
+            return ing.parse_mapareve_public_pages([{"data": [row], "pagination": {"page": 1, "per_page": 20, "next": None}}])[0]
+
+        def make_evse(eid, price, restrs):
+            return {
+                "evse_id": eid, "status": "AVAILABLE", "status_updated_at": "2026-10-15T10:00:00Z",
+                "parking_restrictions": list(restrs),
+                "connectors": [{"id": f"c-{eid}", "standard": "IEC_62196_T2", "format": "SOCKET", "max_electric_power": 22000,
+                                "tariffs": [{"tariff": {"id": f"t-{eid}", "currency": "EUR", "elements": [{"price_components": [{"type": "ENERGY", "price": price}]}]}}]}],
+            }
+
+        for restricted_enum in ("MOTORCYCLES", "DISABLED"):
+            ev_restricted = make_evse("E1", 0.08, [restricted_enum])
+            ev_public = make_evse("E2", 0.64, ["EV_ONLY"])
+            for order in ([ev_restricted, ev_public], [ev_public, ev_restricted]):
+                with self.subTest(restricted_enum=restricted_enum, first=order[0]["evse_id"]):
+                    parsed = two_evse_row(order)
+                    self.assertEqual(parsed["price_min"], 0.08)
+                    resolved = parsed["resolved_tariff"]
+                    self.assertFalse(resolved["reference_eligible"], resolved)
+                    self.assertIn(f"ocpi_parking:{restricted_enum.lower()}", resolved["exclusion_reasons"])
+
+        # When the EV_ONLY bay itself supplies the minimum price (0.35 < 0.64), it remains eligible.
+        ev_moto_dear = make_evse("E1", 0.64, ["MOTORCYCLES"])
+        ev_car_cheap = make_evse("E2", 0.35, ["EV_ONLY"])
+        for order in ([ev_moto_dear, ev_car_cheap], [ev_car_cheap, ev_moto_dear]):
+            parsed = two_evse_row(order)
+            self.assertEqual(parsed["price_min"], 0.35)
+            self.assertTrue(parsed["resolved_tariff"]["reference_eligible"])
+
+    def test_p1_2b_nested_only_ocm_usage_and_status_ids_survive_and_exclude_on_merge(self) -> None:
+        reve = make_mapareve_row(elements=[{"price_components": [{"type": "ENERGY", "price": 0.39}]}])
+        for label, poi_patch, expected_code in [
+            ("nested_usage_id_3", {"UsageType": {"ID": 3}, "StatusType": {"ID": 50, "Title": "Operational", "IsOperational": True}}, "ocm_usage:usagetypeid_3"),
+            ("nested_status_id_100", {"UsageType": {"ID": 1, "Title": "Public"}, "StatusType": {"ID": 100}}, "ocm_status:statustypeid_100"),
+        ]:
+            with self.subTest(case=label):
+                tmpdir = Path(tempfile.mkdtemp())
+                self.addCleanup(lambda d=tmpdir: shutil.rmtree(d, ignore_errors=True))
+                poi = {
+                    "ID": 888111, "UUID": "NESTED-UUID", "UsageCost": "0.30 €/kWh",
+                    "AddressInfo": {"Title": "Parking Central Norte", "AddressLine1": "Calle Valois 1", "Town": "Puerto de la Cruz",
+                                    "Latitude": LAT, "Longitude": LON, "Country": {"ISOCode": "ES"}},
+                    "Connections": [{"ID": 1, "ConnectionType": {"Title": "Type 2 (Socket Only)"}, "PowerKW": 22, "Quantity": 2,
+                                     "StatusType": {"Title": "Operational", "IsOperational": True}}],
+                    "NumberOfPoints": 2,
+                    **poi_patch,
+                }
+                with gzip.open(tmpdir / "ocm_poi.json.gz", "wt", encoding="utf-8") as fh:
+                    fh.write(json.dumps(poi) + "\n")
+                ocm_rows = []
+                with mock.patch.object(ing, "CACHE", tmpdir):
+                    ing.source_openchargemap(ocm_rows)
+                self.assertEqual(len(ocm_rows), 1)
+                for reverse in (False, True):
+                    pair = [copy.deepcopy(reve), copy.deepcopy(ocm_rows[0])] if reverse else [copy.deepcopy(ocm_rows[0]), copy.deepcopy(reve)]
+                    merged = build_two_stage(pair)[0]
+                    self.assertTrue(merged["resolved_tariff"]["site_access_restricted"])
+                    self.assertFalse(merged["resolved_tariff"]["reference_eligible"])
+                    self.assertIn(expected_code, merged["resolved_tariff"]["exclusion_reasons"])
+
+    def test_p1_3_contradictory_osm_note_only_osm_and_bad_ocm_usage_cost_fail_closed(self) -> None:
+        # Repro A & B via real source_osm parser + DGT-primary merge.
+        osm_payload = json.dumps({"elements": [
+            {"type": "node", "id": 920001, "lat": LAT, "lon": LON,
+             "tags": {"amenity": "charging_station", "name": "Parking Central Norte", "fee": "no", "charge": "0.45 EUR/kWh", "socket:type2": "2"}},
+            {"type": "node", "id": 920002, "lat": LAT + 0.05, "lon": LON,
+             "tags": {"amenity": "charging_station", "name": "Staff Note Site", "fee": "yes", "note": "0.02 EUR/kWh for staff only", "socket:type2": "2"}},
+        ]}).encode("utf-8")
+        osm_rows = []
+        with mock.patch.object(ing, "cached_overpass", return_value=osm_payload), mock.patch.object(ing, "OVERPASS_TILE_PAUSE_SECONDS", 0):
+            ing.source_osm(osm_rows)
+        by_id = {r["raw"]["osm_id"]: r for r in osm_rows}
+        self.assertFalse(by_id[920001]["resolved_tariff"]["reference_eligible"])
+        self.assertIn("osm_fee_charge_contradiction", by_id[920001]["resolved_tariff"]["exclusion_reasons"])
+        self.assertFalse(by_id[920002]["resolved_tariff"]["reference_eligible"])
+        self.assertIn("osm_unstructured_price", by_id[920002]["resolved_tariff"]["exclusion_reasons"])
+
+        for osm_id, expected_reason in ((920001, "osm_fee_charge_contradiction"), (920002, "osm_unstructured_price")):
+            osm_rec = by_id[osm_id]
+            dgt_rows = []
+            ing.add_record(
+                dgt_rows, source="DGT National Access Point charging registry", source_url=DGT_URL,
+                name=osm_rec["name"], address="Calle Valois 1", city="Puerto de la Cruz",
+                lat=osm_rec["lat"], lon=osm_rec["lon"], price_min=None,
+                reliability="official-charger-location-price-unknown", raw={"corroboration_only": True},
+            )
+            for reverse in (False, True):
+                merged = build_two_stage([copy.deepcopy(osm_rec), copy.deepcopy(dgt_rows[0])] if reverse else [copy.deepcopy(dgt_rows[0]), copy.deepcopy(osm_rec)])[0]
+                self.assertFalse(merged["resolved_tariff"]["reference_eligible"])
+                self.assertIn(expected_reason, merged["resolved_tariff"]["exclusion_reasons"])
+
+        # Repro C via real source_openchargemap parser: "3,7kw" and Unicode minus "−0.45 €/kWh".
+        tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(tmpdir, ignore_errors=True))
+        pois = [
+            {"ID": 930001, "UUID": "KW-UUID", "UsageCost": "3,7kw",
+             "AddressInfo": {"Title": "Bad kW OCM", "AddressLine1": "Calle 1", "Town": "València", "Latitude": 39.47, "Longitude": -0.37, "Country": {"ISOCode": "ES"}},
+             "Connections": [{"ID": 1, "ConnectionType": {"Title": "Type 2 (Socket Only)"}, "PowerKW": 22, "Quantity": 1, "StatusType": {"Title": "Operational", "IsOperational": True}}],
+             "NumberOfPoints": 1, "UsageType": {"ID": 1, "Title": "Public"}, "StatusType": {"ID": 50, "Title": "Operational", "IsOperational": True}},
+            {"ID": 930002, "UUID": "MINUS-UUID", "UsageCost": "\u22120.45 €/kWh",
+             "AddressInfo": {"Title": "Unicode Minus OCM", "AddressLine1": "Calle 2", "Town": "València", "Latitude": 39.48, "Longitude": -0.37, "Country": {"ISOCode": "ES"}},
+             "Connections": [{"ID": 2, "ConnectionType": {"Title": "Type 2 (Socket Only)"}, "PowerKW": 22, "Quantity": 1, "StatusType": {"Title": "Operational", "IsOperational": True}}],
+             "NumberOfPoints": 1, "UsageType": {"ID": 1, "Title": "Public"}, "StatusType": {"ID": 50, "Title": "Operational", "IsOperational": True}},
+        ]
+        with gzip.open(tmpdir / "ocm_poi.json.gz", "wt", encoding="utf-8") as fh:
+            for p in pois:
+                fh.write(json.dumps(p) + "\n")
+        ocm_rows = []
+        with mock.patch.object(ing, "CACHE", tmpdir):
+            ing.source_openchargemap(ocm_rows)
+        by_ocm = {r["raw"]["ID"]: r for r in ocm_rows}
+        self.assertFalse(by_ocm[930001]["resolved_tariff"]["reference_eligible"])
+        self.assertIn("non_kwh_unit:kw", by_ocm[930001]["resolved_tariff"]["exclusion_reasons"])
+        self.assertFalse(by_ocm[930002]["resolved_tariff"]["reference_eligible"])
+        self.assertIn("invalid_price", by_ocm[930002]["resolved_tariff"]["exclusion_reasons"])
+
+    def test_p1_4_valencia_group_eligibility_is_order_invariant_beyond_three_sockets(self) -> None:
+        good_sockets = [
+            {"attributes": {"emplazamie": "C/ PRUEBA 10", "precio__iv": "0,30 €/kWh", "potenc_ia": "22 kW", "observacio": ""}, "geometry": {"x": -0.37, "y": 39.47}}
+            for _ in range(3)
+        ]
+        bad_socket = {"attributes": {"emplazamie": "C/ PRUEBA 10", "precio__iv": "0,07 €/kWp", "potenc_ia": "7,5 kW", "observacio": ""}, "geometry": {"x": -0.37, "y": 39.47}}
+        results = []
+        for features in (good_sockets + [bad_socket], [bad_socket] + good_sockets):
+            rows = []
+            with mock.patch.object(ing, "cached_fetch", return_value=json.dumps({"features": features}).encode("utf-8")):
+                ing.source_valencia_municipal(rows)
+            self.assertEqual(len(rows), 1)
+            results.append(rows[0]["resolved_tariff"])
+            self.assertFalse(rows[0]["resolved_tariff"]["reference_eligible"])
+            self.assertIn("non_kwh_unit:kwp", rows[0]["resolved_tariff"]["exclusion_reasons"])
+        self.assertEqual(results[0], results[1])
+
+    def test_p1_5_serialized_main_record_and_equal_price_ties_are_order_invariant(self) -> None:
+        # Repro A: serialized origin/main deduplicated OSM record (charge_price_claims WITHOUT precomputed eligibility).
+        osm_cond = make_osm_row(price_min=0.0, tags={"fee": "no", "fee:conditional": "yes @ (Mo-Fr 8:00-18:00)"})
+        legacy_main_deduped = copy.deepcopy(osm_cond)
+        legacy_main_deduped.pop("resolved_tariff", None)
+        legacy_main_deduped["charge_price_claims"] = [{
+            "price_min": 0.0,
+            "source": "OpenStreetMap public tags",
+            "source_url": OSM_URL,
+            "charge_claim": dict(osm_cond["charge_claim"]),
+            "free_condition": osm_cond["free_condition"],
+        }]
+        serialized = json.loads(json.dumps(legacy_main_deduped))
+        direct_resolved = te.resolve_station_tariff(serialized)
+        self.assertFalse(direct_resolved["reference_eligible"])
+        self.assertIn("osm_fee_conditional", direct_resolved["exclusion_reasons"])
+        after_dedupe = ing.dedupe([copy.deepcopy(serialized)])[0]
+        self.assertFalse(after_dedupe["resolved_tariff"]["reference_eligible"])
+        self.assertIn("osm_fee_conditional", after_dedupe["resolved_tariff"]["exclusion_reasons"])
+
+        # Repro B: two equal-price OSM claims with different URLs must never flip eligibility with input order.
+        url_clean = "https://www.openstreetmap.org/node/11111"
+        url_cond = "https://www.openstreetmap.org/node/22222"
+        claim_clean = {
+            "price_min": 0.0, "source": "OpenStreetMap public tags", "source_url": url_clean,
+            "charge_claim": {"type": "free", "source": "OpenStreetMap public tags", "url": url_clean, "price_min": 0.0, "summary": "fee=no"},
+            "eligibility": {"source_eligible": True, "reasons": [], "unit": "kWh", "currency": "EUR", "conditional": False},
+        }
+        claim_cond = {
+            "price_min": 0.0, "source": "OpenStreetMap public tags", "source_url": url_cond,
+            "charge_claim": {"type": "free", "source": "OpenStreetMap public tags", "url": url_cond, "price_min": 0.0, "summary": "fee=no"},
+            "eligibility": {"source_eligible": False, "reasons": ["osm_fee_conditional"], "unit": "kWh", "currency": "EUR", "conditional": True},
+        }
+        res_pair = []
+        for ordered_claims in ([claim_clean, claim_cond], [claim_cond, claim_clean]):
+            rec = {
+                "source": "OpenStreetMap public tags", "source_url": url_cond, "price_min": 0.0,
+                "charge_claim": dict(claim_cond["charge_claim"]),
+                "charge_price_claims": copy.deepcopy(ordered_claims),
+                "raw": {"fee": "no", "fee:conditional": "yes @ (Mo-Fr 8:00-18:00)"},
+            }
+            resolved = te.resolve_station_tariff(rec)
+            self.assertFalse(resolved["reference_eligible"])
+            self.assertIn("osm_fee_conditional", resolved["exclusion_reasons"])
+            res_pair.append(resolved)
+        self.assertEqual(res_pair[0], res_pair[1])
+
+        # Dedupe of two equal-price OSM records (clean vs conditional) fails closed in BOTH input orders.
+        osm_clean = make_osm_row(price_min=0.0, tags={"fee": "no"})
+        osm_clean["source_url"] = osm_clean["charge_claim"]["url"] = url_clean
+        osm_clean["sources"][0]["url"] = url_clean
+        osm_c2 = make_osm_row(price_min=0.0, tags={"fee": "no", "fee:conditional": "yes @ (08:00-18:00)"})
+        osm_c2["source_url"] = osm_c2["charge_claim"]["url"] = url_cond
+        osm_c2["sources"][0]["url"] = url_cond
+        for pair in ([osm_clean, osm_c2], [osm_c2, osm_clean]):
+            merged = ing.dedupe(copy.deepcopy(pair))[0]
+            self.assertFalse(merged["resolved_tariff"]["reference_eligible"])
+            self.assertIn("osm_fee_conditional", merged["resolved_tariff"]["exclusion_reasons"])
+
+    def test_p1_6_malformed_inputs_never_raise_or_abort_remaining_ingestion(self) -> None:
+        # Gzipped OCM JSONL: malformed UsageTypeID=[] followed by a valid POI must process both without aborting.
+        tmpdir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(tmpdir, ignore_errors=True))
+        bad_poi = {
+            "ID": 940001, "UUID": "BAD-LIST-ID", "UsageCost": "0.30 €/kWh", "UsageTypeID": [], "StatusTypeID": {},
+            "AddressInfo": {"Title": "Malformed OCM", "AddressLine1": "Calle 1", "Town": "València", "Latitude": 39.47, "Longitude": -0.37, "Country": {"ISOCode": "ES"}},
+            "Connections": [{"ID": 1, "ConnectionType": {"Title": "Type 2 (Socket Only)"}, "PowerKW": 22, "Quantity": 1, "StatusType": {"Title": "Operational", "IsOperational": True}}],
+            "NumberOfPoints": 1, "UsageType": {"Title": "Public"}, "StatusType": {"Title": "Operational", "IsOperational": True},
+        }
+        good_poi = {
+            "ID": 940002, "UUID": "GOOD-POI", "UsageCost": "0.30 €/kWh",
+            "AddressInfo": {"Title": "Valid OCM", "AddressLine1": "Calle 2", "Town": "València", "Latitude": 39.48, "Longitude": -0.37, "Country": {"ISOCode": "ES"}},
+            "Connections": [{"ID": 2, "ConnectionType": {"Title": "Type 2 (Socket Only)"}, "PowerKW": 22, "Quantity": 1, "StatusType": {"Title": "Operational", "IsOperational": True}}],
+            "NumberOfPoints": 1, "UsageType": {"ID": 1, "Title": "Public"}, "StatusType": {"ID": 50, "Title": "Operational", "IsOperational": True},
+        }
+        with gzip.open(tmpdir / "ocm_poi.json.gz", "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps(bad_poi) + "\n")
+            fh.write(json.dumps(good_poi) + "\n")
+        ocm_rows = []
+        with mock.patch.object(ing, "CACHE", tmpdir):
+            ing.source_openchargemap(ocm_rows)
+        self.assertEqual([r["raw"]["ID"] for r in ocm_rows], [940001, 940002])
+        self.assertTrue(ocm_rows[1]["resolved_tariff"]["reference_eligible"])
+
+        # Direct malformed shapes: components=1, evses=1, tariff_types=True, oversized int 10**400, unhashable tariff_basis.
+        for label, bad_rec in [
+            ("components_int", {"source": "Canarias te recarga public map", "price_min": 0.30, "tariff_details": {"components": 1}}),
+            ("evses_int", {"source": ing.MAPAREVE_PUBLIC_SOURCE, "price_min": 0.30, "raw": {"evses": 1}}),
+            ("tariff_types_bool", {"source": ing.MAPAREVE_PUBLIC_SOURCE, "price_min": 0.30, "raw": {"ocpi_tariff_summary": {"tariff_types": True}}}),
+            ("oversized_int_price", {"source": "Test", "price_min": 10**400}),
+            ("unhashable_tariff_basis", {"source": "Canarias te recarga public map", "price_min": 0.30, "raw": {"tariff_basis": ["bad"]}}),
+            ("unhashable_usage_id", {"source": "OpenChargeMap public snapshot", "price_min": 0.30, "raw": {"UsageTypeID": [], "StatusTypeID": {}}}),
+        ]:
+            with self.subTest(case=label):
+                resolved = te.resolve_station_tariff(bad_rec)
+                self.assertIsInstance(resolved, dict)
+                self.assertFalse(resolved["reference_eligible"])
+
+
 if __name__ == "__main__":
     unittest.main()
