@@ -21,6 +21,11 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+try:
+    from .source_transport import PUBLIC_LIVE_URLS
+except ImportError:
+    from source_transport import PUBLIC_LIVE_URLS
+
 UNCERTAIN_KM = 0.08
 MAX_LOCATIONS = 150
 
@@ -36,6 +41,11 @@ FUTURE_TOLERANCE = timedelta(minutes=5)
 FAILED_AREA_MARGIN_KM = 1.0
 # Per-station detail files of network sources. A failed one loses detail, not the listing.
 DETAIL_ONLY_FILES = re.compile(r"zunder_location_\d+\.json")
+# Networks with one authoritative inventory file. Match the adapter's cache name, URL
+# and TTL for retention only. Status and pricing fetches still count in matrix health.
+NETWORK_LISTINGS = {
+    "endolla": ("barcelona_endolla_locations.json", PUBLIC_LIVE_URLS["endolla-static"], timedelta(hours=1)),
+}
 
 SPAIN = (27.4, -18.4, 43.9, 4.5)
 CANARIES = (27.4, -18.4, 29.5, -13.3)
@@ -192,9 +202,9 @@ def failed_areas(intel: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
     """
     areas: Dict[str, List[Dict[str, Any]]] = {}
     for artifact in (intel.get("fetch_evidence") or {}).get("artifacts") or []:
-        if not isinstance(artifact, dict) or not (artifact.get("cache") or {}).get("fallback"):
+        if not isinstance(artifact, dict) or _cache_column(artifact.get("cache_name")) != "osm":
             continue
-        if _cache_column(artifact.get("cache_name")) != "osm":
+        if not (artifact.get("cache") or {}).get("fallback"):
             continue
         area, stamp = _overpass_area(artifact.get("url")), clock(artifact.get("fetched_at"))
         if area and stamp and stamp.endswith("Z"):
@@ -302,16 +312,18 @@ def stale_columns(intel: Dict[str, Any], now: datetime) -> Dict[str, str]:
     return stale
 
 
-def _listing_artifact(artifact: Any) -> bool:
-    """Whether a fetched file decides which stations a source lists. Detail pages only add facts."""
-    if not isinstance(artifact, dict):
+def _fresh_network_listing(artifact: dict, url: str, ttl: timedelta, now: datetime) -> bool:
+    """Only a successful inventory fetch inside its own cache lifetime can prove a loss."""
+    cache = artifact.get("cache")
+    age = artifact.get("age_seconds")
+    stamp = clock(artifact.get("fetched_at"))
+    if (artifact.get("url") != url or artifact.get("error") or not isinstance(cache, dict)
+            or not isinstance(cache.get("hit"), bool) or cache.get("fallback") is not False
+            or cache.get("stale") is not False or type(age) not in (int, float) or not 0 <= age < ttl.total_seconds()
+            or not stamp or not stamp.endswith("Z")):
         return False
-    column = _cache_column(artifact.get("cache_name"))
-    if column is None:
-        return False
-    name = str(artifact.get("cache_name")).lower()
-    prefix = next(c.get("listing_files") for c in COLUMNS if c["id"] == column)
-    return name.startswith(prefix) if prefix else not DETAIL_ONLY_FILES.fullmatch(name)
+    fetched = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    return -FUTURE_TOLERANCE <= now - fetched < ttl
 
 
 def absence_proof(intel: Dict[str, Any], now: datetime) -> Dict[str, Any]:
@@ -326,12 +338,21 @@ def absence_proof(intel: Dict[str, Any], now: datetime) -> Dict[str, Any]:
         if column:
             columns.add(column)
     for artifact in (intel.get("fetch_evidence") or {}).get("artifacts") or []:
-        if not _listing_artifact(artifact):
+        if not isinstance(artifact, dict):
             continue
-        column = _cache_column(artifact.get("cache_name"))
-        evidence.add(column)
-        if (artifact.get("cache") or {}).get("fallback") and str(artifact.get("cache_name")).lower() not in local:
+        name = str(artifact.get("cache_name") or "").lower()
+        column = _cache_column(name)
+        if not column or DETAIL_ONLY_FILES.fullmatch(name):
+            continue
+        if column in NETWORK_LISTINGS:
+            listing, url, ttl = NETWORK_LISTINGS[column]
+            if name != listing:
+                continue
+            if not _fresh_network_listing(artifact, url, ttl, now):
+                columns.add(column)
+        elif (artifact.get("cache") or {}).get("fallback") and name not in local:
             columns.add(column)
+        evidence.add(column)
     return {"columns": columns, "evidence": evidence, "areas": failed_areas(intel)}
 
 
