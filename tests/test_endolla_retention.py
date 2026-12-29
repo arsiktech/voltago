@@ -5,8 +5,10 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from copy import deepcopy
 from datetime import timedelta
+from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +24,7 @@ import test_official_national_sources as fixtures
 from source_matrix import absence_proof, absence_unproven, column_fetches
 from station_identity import distance_m
 from station_retention import apply_retention, build_time
+from test_public_hardening import _start_server, _stop_server
 from test_station_retention import gate
 
 
@@ -115,7 +118,7 @@ class EndollaRetentionTests(unittest.TestCase):
                 self.assertEqual(report["new"], [self.old["id"]])
                 self.assertFalse(any(row.get("merged_ids") for row in rebuilt["records"]))
 
-    def test_refresh_rejection_retention_and_return(self):
+    def runtime_bundle(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         seed = state / "runs" / "seed"
         seed.mkdir(parents=True)
@@ -129,6 +132,63 @@ class EndollaRetentionTests(unittest.TestCase):
         self.enterContext(patch.object(server, "_KNOWN_IDS_CACHE", {"ts": 0, "ids": set()}))
         self.addCleanup(community.configure, community._DB_PATH, community._PHOTOS_DIR)
         community.configure(state / "community.db", state / "photos")
+        return state, current
+
+    def test_exact_import_checks_fetch_metadata_even_with_all_ids_present(self):
+        state, current = self.runtime_bundle()
+        original = current.resolve()
+        path = state / "import.json"
+        self.enterContext(patch.dict(server.RATE_BUCKETS, clear=True))
+        httpd, thread = _start_server()
+        self.addCleanup(_stop_server, httpd, thread)
+
+        def statuses():
+            codes = []
+            for route in ("source-health", "sources", "location-sources?bbox=41.37,2.14,41.43,2.20"):
+                with closing(HTTPConnection(*httpd.server_address, timeout=5)) as client:
+                    client.request("GET", "/api/" + route)
+                    with client.getresponse() as response:
+                        response.read()
+                        codes.append(response.status)
+            return codes
+
+        artifacts = self.baseline["fetch_evidence"]["artifacts"]
+        locations, *_, faq = artifacts
+        invalid = [
+            [*artifacts[:-1], dict(faq, cache="invalid")],
+            [dict(locations, cache=123), *artifacts[1:]],
+            [{"cache_name": "osm_es_area_chargers_1.json", "cache": True}],
+            [{"cache_name": "other.json", "cache": []}],
+            [{"cache": False}], [{"cache": 0}], [{"cache": ""}], [{"cache": [1]}],
+            [None], [42], {}, "invalid", None,
+        ]
+        for i, evidence in enumerate([{"artifacts": entries} for entries in invalid] + ["invalid"]):
+            with self.subTest(case=i):
+                candidate = {**self.baseline, "fetch_evidence": evidence}
+                path.write_text(json.dumps(candidate))
+                code = runtime.refresh(ROOT, state, 30, candidate_path=path)
+                receipt = json.loads((state / "last.json").read_text())
+                self.assertEqual((code, receipt["stage"], statuses()), (1, "delta", [200] * 3))
+                self.assertIn("fetch_evidence", receipt["gate_failures"][0])
+                self.assertFalse(receipt["promoted"])
+                self.assertEqual(current.resolve(), original)
+                # Direct reads of an older bad bundle must stay usable too.
+                with patch.object(server, "load_intelligence_meta", return_value=candidate):
+                    self.assertEqual(statuses(), [200] * 3)
+                    self.assertIn(receipt["gate_failures"][0], server.source_health_summary()["intelligence"]["errors"])
+                self.assertFalse(absence_proof(candidate, build_time(candidate["generated_at"]))["evidence"])
+
+        # Older catalogues may omit cache metadata or record it as null.
+        locations.pop("cache")
+        faq["cache"] = None
+        path.write_text(json.dumps(self.baseline))
+        self.assertEqual(runtime.refresh(ROOT, state, 30, candidate_path=path), 0)
+        self.assertNotEqual(current.resolve(), original)
+        self.assertEqual(current.read_bytes(), path.read_bytes())
+        self.assertEqual(statuses(), [200] * 3)
+
+    def test_refresh_rejection_retention_and_return(self):
+        state, current = self.runtime_bundle()
         real_stage = runtime.run_stage
 
         def refresh(candidate, *, rejected=False, strategy="auto", imported=False):

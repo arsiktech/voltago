@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple
 
 import station_retention
+from source_matrix import checked_fetch_artifacts
 from source_policy import load_source_policy_exclusions, partition_records
 from station_identity import identity_keys
 from station_retention import RETAINED_KEY
@@ -333,6 +334,10 @@ def main() -> int:
         failures.append(f"station retirement list rejected: {exc}")
     policy = load_source_policy_exclusions(args.policy_exclusions)
     rebuilt_payload, rebuilt_rows, rebuilt_excluded = load_partitioned(args.rebuilt, policy)
+    try:
+        checked_fetch_artifacts(rebuilt_payload)
+    except ValueError as exc:
+        failures.append(str(exc))
     claimed = rebuilt_payload.get(RETAINED_KEY) if isinstance(rebuilt_payload.get(RETAINED_KEY), list) else []
     captured = {str(row.get("id") or ""): None for row in claimed}
     baseline_payload, baseline_rows, baseline_excluded = load_partitioned(args.baseline, policy, captured)
