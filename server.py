@@ -4080,6 +4080,7 @@ def attach_community_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 RETAINED_PRICE_FIELDS = (
     "price_min", "price_max", "price_native_min", "price_native_max", "price_native_unit", "current_price_min",
     "price_label", "price", "tariff", "pricing", "price_window_status", "price_evidence", "charge_claim",
+    "charge_price_claims", "resolved_tariff", "tariff_details",
     "claim_conflict", "free_condition", "insight",
 )
 
@@ -4099,6 +4100,9 @@ def retained_station(identifier: str) -> Optional[Dict[str, Any]]:
             # Nothing the row said about price may read as current, or be quoted without a date.
             for field in RETAINED_PRICE_FIELDS:
                 station.pop(field, None)
+            if isinstance(station.get("raw"), dict):
+                station["raw"].pop("ocpi_tariff_summary", None)
+                station["raw"].pop("valencia_tariff_summary", None)
             station["sources"] = [{key: value for key, value in source.items() if key != "evidence"}
                                   for source in station.get("sources") or [] if isinstance(source, dict)]
             return station

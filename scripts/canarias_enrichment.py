@@ -122,6 +122,8 @@ def _set_price(record, price, summary, engine):
         "type": "free" if price == 0 else "cheap" if price is not None and price <= .25
         else "paid" if price is not None else "price_unknown", "summary": summary,
     }
+    record["site_access_restrictions"] = engine.merge_site_access_restrictions([record])
+    record["resolved_tariff"] = engine.evaluate_record_tariff(record)
 
 
 def apply_detail(record: dict, detail: dict, artifact, engine) -> None:
@@ -192,6 +194,8 @@ def apply_detail(record: dict, detail: dict, artifact, engine) -> None:
                                + tariff.get("text", ""))[:1000]
     record["source_integration"]["note"] = (
         "Public map and identity-checked charger-page facts; directory evidence, not live availability.")
+    record["site_access_restrictions"] = engine.merge_site_access_restrictions([record])
+    record["resolved_tariff"] = engine.evaluate_record_tariff(record)
 
 
 def enrich_records(records: list[dict], engine, *, cache_dir: Path | None = None,
@@ -366,6 +370,8 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
         if _canarias(old):
             new["insight"] = record["sources"][0]["evidence"]
         new["source_count"] = len(new["sources"])
+        new["site_access_restrictions"] = engine.merge_site_access_restrictions([old, record, new])
+        new["resolved_tariff"] = engine.evaluate_record_tariff(new)
         candidate["records"][index] = new
         report["changed"] += 1
     candidate["generated_at"] = engine.now_iso()

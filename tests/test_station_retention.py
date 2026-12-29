@@ -663,6 +663,36 @@ class ServingTests(unittest.TestCase):
         result = agent_mcp.get_charger({"id": "gone"}, server)
         self.assertNotIn("free to use", json.dumps(result).lower())
 
+    def test_retained_station_strips_new_tariff_and_ocpi_summary_fields(self) -> None:
+        for field in ("charge_price_claims", "resolved_tariff", "tariff_details"):
+            self.assertIn(field, server.RETAINED_PRICE_FIELDS)
+        self.meta[RETAINED_KEY][0].update(
+            charge_price_claims=[{"source": "MapaREVE public OCPI snapshot", "price_min": 0.25, "reference_eligible": True}],
+            resolved_tariff={"reference_eligible": True, "exclusion_reasons": [], "price_min": 0.25},
+            tariff_details={"energy_eur_per_kwh": 0.25, "components": [{"type": "ENERGY", "price": 0.25}]},
+        )
+        self.meta[RETAINED_KEY][0]["raw"]["ocpi_tariff_summary"] = {
+            "energy_prices": [0.25],
+            "eligible_energy_prices": [0.25],
+        }
+        self.meta[RETAINED_KEY][0]["raw"]["valencia_tariff_summary"] = {
+            "raw_price_texts": ["0,19 €/kWp"],
+            "valid_prices": [],
+        }
+        found = server.retained_station("gone")
+        for field in ("charge_price_claims", "resolved_tariff", "tariff_details"):
+            self.assertNotIn(field, found)
+        self.assertNotIn("ocpi_tariff_summary", found["raw"])
+        self.assertNotIn("valencia_tariff_summary", found["raw"])
+        # Underlying baseline metadata remains untouched.
+        self.assertIn("ocpi_tariff_summary", self.meta[RETAINED_KEY][0]["raw"])
+        with mock.patch.object(server, "live_response", side_effect=AssertionError("no live lookup")):
+            mcp_result = agent_mcp.get_charger({"id": "gone"}, server)
+        blob = json.dumps(mcp_result)
+        self.assertNotIn("ocpi_tariff_summary", blob)
+        self.assertNotIn("resolved_tariff", blob)
+        self.assertNotIn("charge_price_claims", blob)
+
     def test_intel_response_leaves_out_retained_rows_and_retirements(self) -> None:
         result = server.intelligence_response({"limit": ["1"]})
         self.assertEqual([row["id"] for row in result["records"]], ["listed"])
