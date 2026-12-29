@@ -292,6 +292,8 @@ export interface Station {
   tariff_details?: TariffDetails
   /** Per-row marker for a station retained from a failed live refresh. */
   cache_stale?: boolean
+  /** True when projected through the allowlist stale-freshness boundary. */
+  stale_projected?: boolean
   source_reported_unavailable?: { summary?: string }
 }
 

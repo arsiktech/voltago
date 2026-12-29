@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react'
 import { stationTitle, boundedLabel } from '../lib/provider'
 import { sourceName, stationSourceAction } from '../lib/stationSource'
 import { mapPinPreview, parkingText, stationPrice } from '../lib/stationPresentation'
+import { STALE_FRESHNESS_MESSAGE } from '../lib/staleFreshness'
 import { guardBasemapShieldFilters } from '../lib/basemap'
 import * as maplibregl from 'maplibre-gl'
 import mapWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
@@ -360,12 +361,12 @@ function popupHTML(st: Station): string {
   const maps = isRouteReady(st) ? mapsUrl(st) : null
   const googleMaps = googleMapsLink(st)
   const source = stationSourceAction(st)
-  const provenance = source?.name || sourceName(st.primary_source?.url || st.source_url, st.primary_source?.name || st.source)
+  const provenance = source?.name || sourceName(st.primary_source?.url || st.source_url, st.stale_projected ? undefined : (st.primary_source?.name || st.source))
   const kicker = [stale ? 'Cached · not live' : notLive ? 'Not live' : avail, stationAgeText(st)].filter(Boolean).join(' · ')
   const kickerColor = notLive ? 'var(--muted)' : 'var(--brand-strong)'
   const city = [st.address, st.city].filter(Boolean).join(' · ')
   const access = accessNote || st.access?.label || 'Verify on site'
-  const terms = [...price.notes, tariffWindowText(st)].filter(Boolean)
+  const terms = st.stale_projected ? [] : [...price.notes, tariffWindowText(st)].filter(Boolean)
   const row = (label: string, value: string, warn = false) =>
     `<div class="pin-row"><span>${escapeHtml(label)}</span><strong${warn ? ' class="text-check"' : ''}>${escapeHtml(value)}</strong></div>`
 
@@ -397,7 +398,9 @@ function popupHTML(st: Station): string {
     `</div>` +
     (city ? `<div style="font-size:11px;color:var(--muted);margin-bottom:8px">${escapeHtml(city)}</div>` : '') +
     `<p style="font-size:11px;line-height:1.4;color:var(--muted);margin:0 0 10px">${
-      stale
+      st.stale_projected
+        ? STALE_FRESHNESS_MESSAGE
+        : stale
         ? 'Cached, not live. Check source before driving.'
         : notLive
         ? 'Not live. Confirm price and access before driving.'

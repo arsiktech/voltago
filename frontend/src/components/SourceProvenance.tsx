@@ -30,16 +30,23 @@ function SourceLink({ st, url, name, scope }: { st: Station; url?: string | null
 
 export function SourceProvenance({ st }: { st: Station }) {
   const reduceMotion = useReducedMotion()
-  const charge = st.charge_claim
-  const parking = st.parking_claim
-  const conflict = st.claim_conflict
+  const stale = st.stale_projected === true
+  const charge = stale ? undefined : st.charge_claim
+  const parking = stale ? undefined : st.parking_claim
+  const conflict = stale ? undefined : st.claim_conflict
   const sources = st.sources || []
   const corr = corroboration(st)
-  const photoLinks = sourcePhotoLinks(st)
+  const photoLinks = stale ? [] : sourcePhotoLinks(st)
   const details = st.source_details
-  const contact = details?.contact
-  const conditions = tariffNotes(st)
+  const contact = stale ? undefined : details?.contact
+  const conditions = stale ? [] : tariffNotes(st)
   const pageConnectors = sourcePageConnectors(st)
+  const hasDetailsSection = Boolean(
+    details && (
+      (!stale && (details.description || details.opening_hours || details.access || contact || (details.notes && details.notes.length > 0))) ||
+      publicWebUrl(details.source_url)
+    ),
+  )
 
   return (
     <motion.div
@@ -61,12 +68,12 @@ export function SourceProvenance({ st }: { st: Station }) {
         </div>
       )}
 
-      {details && (
+      {hasDetailsSection && details && (
         <section className="space-y-1.5 text-sm text-fg-soft" aria-label="Charger information">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Charger information</h3>
-          {details.description && <p className="whitespace-pre-line">{details.description}</p>}
-          {details.opening_hours && <p><span className="font-medium">Opening hours:</span> {details.opening_hours}</p>}
-          {details.access && <p><span className="font-medium">Access:</span> {details.access}</p>}
+          {!stale && details.description && <p className="whitespace-pre-line">{details.description}</p>}
+          {!stale && details.opening_hours && <p><span className="font-medium">Opening hours:</span> {details.opening_hours}</p>}
+          {!stale && details.access && <p><span className="font-medium">Access:</span> {details.access}</p>}
           {contact && (
             <div className="space-y-1">
               <p className="font-medium">Source contact</p>
@@ -74,10 +81,10 @@ export function SourceProvenance({ st }: { st: Station }) {
               {publicWebUrl(contact.website) && <Ext href={contact.website}>Contact website</Ext>}
             </div>
           )}
-          {details.notes && details.notes.length > 0 && <ul className="list-disc space-y-1 pl-4">
+          {!stale && details.notes && details.notes.length > 0 && <ul className="list-disc space-y-1 pl-4">
             {details.notes.map((note, index) => <li key={index}>{note}</li>)}
           </ul>}
-          {publicWebUrl(details.source_url) && <div className="inline-flex min-h-11 items-center text-xs"><SourceLink st={st} url={details.source_url} name={details.source_name} scope="Information reference" /></div>}
+          {publicWebUrl(details.source_url) && <div className="inline-flex min-h-11 items-center text-xs"><SourceLink st={st} url={details.source_url} name={stale ? undefined : details.source_name} scope="Information reference" /></div>}
         </section>
       )}
 
@@ -98,7 +105,7 @@ export function SourceProvenance({ st }: { st: Station }) {
         </section>
       )}
 
-      {st.tariff_details && (st.tariff_details.text || conditions.length > 0) && (
+      {!stale && st.tariff_details && (st.tariff_details.text || conditions.length > 0) && (
         <section className="space-y-1.5 text-sm text-fg-soft" aria-label="Charging tariff">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Charging tariff</h3>
           {st.tariff_details.text && <p className="whitespace-pre-line">{st.tariff_details.text}</p>}
@@ -133,7 +140,7 @@ export function SourceProvenance({ st }: { st: Station }) {
         </div>
       )}
 
-      {st.access?.note && (
+      {!stale && st.access?.note && (
         <div className="flex items-start gap-2 text-xs text-muted">
           <ShieldCheck size={13} className="mt-0.5 flex-none" />
           <span>
@@ -142,7 +149,7 @@ export function SourceProvenance({ st }: { st: Station }) {
         </div>
       )}
 
-      {st.insight && <p className="text-xs leading-relaxed text-muted">{st.insight}</p>}
+      {!stale && st.insight && <p className="text-xs leading-relaxed text-muted">{st.insight}</p>}
 
       {photoLinks.length > 0 && (
         <section className="space-y-1 text-xs text-muted" aria-label="Source photos">
@@ -154,7 +161,7 @@ export function SourceProvenance({ st }: { st: Station }) {
         </section>
       )}
 
-      {corr.count >= 2 && (
+      {!stale && corr.count >= 2 && (
         <div className="flex items-start gap-2 rounded-lg border border-[color-mix(in_oklab,var(--brand)_30%,transparent)] bg-[color-mix(in_oklab,var(--brand)_10%,transparent)] px-2.5 py-2 text-xs">
           <ShieldCheck size={14} className="mt-0.5 flex-none text-brand-strong" />
           <span className="text-fg-soft">
@@ -179,8 +186,8 @@ export function SourceProvenance({ st }: { st: Station }) {
                 animate={{ opacity: 1, x: 0 }}
                 transition={{ duration: 0.14, delay: Math.min(i, 6) * 0.025 }}
               >
-                <SourceLink st={st} url={s.url} name={s.name} scope="General reference" />
-                {s.evidence && <div className="mt-0.5 text-muted">{s.evidence}</div>}
+                <SourceLink st={st} url={s.url} name={stale ? undefined : s.name} scope="General reference" />
+                {!stale && s.evidence && <div className="mt-0.5 text-muted">{s.evidence}</div>}
                 {(s.attribution || s.license) && (
                   <div className="mt-0.5 text-muted">
                     {s.attribution ? <>Attribution: {s.attribution}</> : null}
@@ -188,7 +195,7 @@ export function SourceProvenance({ st }: { st: Station }) {
                     {s.license ? <Ext href={s.license_url}>{s.license}</Ext> : null}
                   </div>
                 )}
-                {s.transformation && (
+                {!stale && s.transformation && (
                   <div className="mt-0.5 text-muted">Transformation: {s.transformation}</div>
                 )}
                 {s.source_last_updated && (

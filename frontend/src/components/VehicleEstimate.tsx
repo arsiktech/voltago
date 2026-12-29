@@ -5,7 +5,7 @@ import { chargingEstimate } from '../lib/vehicles'
 
 export function VehicleEstimate({ st }: { st: Station }) {
   const { vehicle, target, now, readingsUnavailable } = useVehicleGarage()
-  if (!vehicle) return null
+  if (!vehicle || st.stale_projected) return null
   const estimate = chargingEstimate(vehicle, target, st, now)
   const unavailable = estimate.stale || (readingsUnavailable && vehicle.source.mode === 'live')
   return <section className="ev-station-estimate" aria-label="Charging estimate for your EV">

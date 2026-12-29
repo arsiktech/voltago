@@ -4,6 +4,7 @@ import { ChevronDown, LocateFixed, Moon, RefreshCw, Search, Sun, ArrowUpRight, L
 import { useQuery } from '@tanstack/react-query'
 import { chargerListingQueryOptions, publicTransportErrorMessage, useChargers } from './lib/api'
 import { discoveryRows, readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
+import { isFreshnessStaleForMode, projectStationForStaleDisplay, useFreshnessState } from './lib/staleFreshness'
 import { boxAround, containsCoordinate, isLiveBbox, normalizeBbox, widerBoxAround } from './lib/geo'
 import {
   DEFAULT_FILTERS,
@@ -542,13 +543,32 @@ export default function App() {
     setCommittedBbox(viewport.bbox)
   }
 
-  const allRows: Station[] = useMemo(
+  const freshness = useFreshnessState()
+  const staleActive = isFreshnessStaleForMode(freshness, overview ? 'overview' : 'live', effectiveData)
+
+  const projectRow = useCallback(
+    (st: Station): Station => {
+      if (staleActive) return projectStationForStaleDisplay(st)
+      // In healthy mixed-live responses, retain fresh rows untouched while projecting
+      // individual stale live-source fallback rows through the same allowlist boundary.
+      if (!st.lead && st.cache_stale === true) return projectStationForStaleDisplay(st)
+      return st
+    },
+    [staleActive],
+  )
+
+  const rawAllRows: Station[] = useMemo(
     () =>
       sortNearbyBySafetyAndDistance(
         [...(effectiveData?.stations || []), ...(effectiveData?.leads || [])],
         !overview ? (origin?.coords ?? null) : null,
       ),
     [effectiveData, origin, overview],
+  )
+
+  const allRows: Station[] = useMemo(
+    () => rawAllRows.map(projectRow),
+    [rawAllRows, projectRow],
   )
 
   // Shared chip-filtered rows. The list can still show weaker leads with honest labels;
@@ -558,9 +578,13 @@ export default function App() {
     () => allRows.filter((st) => passesFilters(st, filters, '')),
     [allRows, filters],
   )
-  const mapRows = useMemo(() => discoveryRows(inventory.data?.leads || [], allRows)
+  const inventoryLeads = useMemo(
+    () => (inventory.data?.leads || []).map(projectRow),
+    [inventory.data, projectRow],
+  )
+  const mapRows = useMemo(() => discoveryRows(inventoryLeads, allRows)
     .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && passesFilters(st, filters, '') && isMapLocationVerified(st)),
-    [inventory.data, allRows, filters, showSaved, signedIn, savedIds])
+    [inventoryLeads, allRows, filters, showSaved, signedIn, savedIds])
   // Region shortcuts and location searches own their bounds independently of the map.
   // Intentional map exploration clears an overview region to follow the visible bounds;
   // camera-only changes (selection/resize) must not silently alter the chosen search area.
@@ -618,12 +642,17 @@ export default function App() {
   const noLiveMatches = visibleRows.length > 0 && !visibleRows.some(hasLiveStatus)
   const sourceBackedOnly = usingInstant || liveFailed || responseNotLive || noLiveMatches
   const trustIsNotLive = overview || sourceBackedOnly
+  const rawVisibleCacheStale = useMemo(() => {
+    if (!noLiveMatches) return false
+    const visibleIds = new Set(visibleRows.map(row => row.id))
+    return rawAllRows.some(row => visibleIds.has(row.id) && row.cache_stale === true)
+  }, [noLiveMatches, rawAllRows, visibleRows])
   const trustStatus = statusTrustSummary({
     overview,
     sourceBackedOnly,
     isFetching: query.isFetching,
-    stale: effectiveData?.cache?.stale === true || (noLiveMatches && visibleRows.some(row => row.cache_stale)),
-    mixedLive: responseMixedLive && !noLiveMatches,
+    stale: freshness.offline || effectiveData?.cache?.stale === true || rawVisibleCacheStale,
+    mixedLive: !staleActive && responseMixedLive && !noLiveMatches,
     updated,
     liveReady,
     leadCount,
@@ -669,6 +698,18 @@ export default function App() {
   const scopeLabel = panelRows.length === 1 ? resultScopeLabel(filters).replace('chargers', 'charger') : resultScopeLabel(filters)
   const firstRouteReady = routeReadyRows[0]
   const overviewFailed = overview && (query.isError || query.isPaused) && Boolean(effectiveData)
+  const bannerCache = useMemo(() => {
+    if (!freshness.offline && !freshness.awaitingOnlineRecovery && !staleActive) {
+      return effectiveData?.cache
+    }
+    if (freshness.offline) {
+      return { ...(effectiveData?.cache || {}), stale: true, offline: true }
+    }
+    if (overviewFailed || liveFailed) {
+      return effectiveData?.cache
+    }
+    return { ...(effectiveData?.cache || {}), stale: true }
+  }, [effectiveData?.cache, freshness.offline, freshness.awaitingOnlineRecovery, staleActive, overviewFailed, liveFailed])
   const areaMotionKey = overview ? 'overview' : committedBbox ? bboxKey(committedBbox) : 'nearby'
   const flowHintAction = overview && (geo.status === 'denied' || geo.status === 'unavailable')
     ? requestLocation
@@ -1224,7 +1265,7 @@ export default function App() {
                   onClick={() => query.refetch()}>Retry refresh</button>
               </div>
             )}
-            <CoverageBanner coverage={coverage} cache={effectiveData?.cache} />
+            <CoverageBanner coverage={coverage} cache={bannerCache} />
             {effectiveData?.meta?.truncated && (
               <p role="status" className="text-xs leading-relaxed text-muted">
                 Partial results. Zoom in for more.
