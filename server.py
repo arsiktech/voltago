@@ -4081,6 +4081,7 @@ RETAINED_PRICE_FIELDS = (
     "price_min", "price_max", "price_native_min", "price_native_max", "price_native_unit", "current_price_min",
     "price_label", "price", "tariff", "pricing", "price_window_status", "price_evidence", "charge_claim",
     "claim_conflict", "free_condition", "insight",
+    "charge_price_claims", "resolved_tariff", "tariff_details", "site_access_restrictions",
 )
 
 
@@ -4099,6 +4100,9 @@ def retained_station(identifier: str) -> Optional[Dict[str, Any]]:
             # Nothing the row said about price may read as current, or be quoted without a date.
             for field in RETAINED_PRICE_FIELDS:
                 station.pop(field, None)
+            if isinstance(station.get("raw"), dict):
+                for field in ("ocpi_tariff_summary", "valencia_tariff_summary"):
+                    station["raw"].pop(field, None)
             station["sources"] = [{key: value for key, value in source.items() if key != "evidence"}
                                   for source in station.get("sources") or [] if isinstance(source, dict)]
             return station

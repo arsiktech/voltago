@@ -114,6 +114,13 @@ def fetch_detail(url: str, cache: Path, engine, *, timeout: float = 12,
 
 
 def _set_price(record, price, summary, engine):
+    # A refreshed page replaces this provider's prior contribution, including
+    # any saved copy of the marker quote at the very same price.
+    if "charge_price_claims" in record:
+        record["charge_price_claims"] = [
+            c for c in engine.tariffs.array(record["charge_price_claims"])
+            if isinstance(c, dict) and not _canarias(c) and not _canarias(engine.tariffs.mapping(c.get("charge_claim")))
+        ]
     record.update(price_min=price, is_free=price == 0,
                   is_cheap=price is not None and price <= .25,
                   price_claim_type=engine.price_claim_type_for(price), free_condition=summary)
@@ -122,6 +129,7 @@ def _set_price(record, price, summary, engine):
         "type": "free" if price == 0 else "cheap" if price is not None and price <= .25
         else "paid" if price is not None else "price_unknown", "summary": summary,
     }
+    engine.tariffs.resolve(record)
 
 
 def apply_detail(record: dict, detail: dict, artifact, engine) -> None:
@@ -192,6 +200,7 @@ def apply_detail(record: dict, detail: dict, artifact, engine) -> None:
                                + tariff.get("text", ""))[:1000]
     record["source_integration"]["note"] = (
         "Public map and identity-checked charger-page facts; directory evidence, not live availability.")
+    engine.tariffs.resolve(record)
 
 
 def enrich_records(records: list[dict], engine, *, cache_dir: Path | None = None,
@@ -366,6 +375,7 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
         if _canarias(old):
             new["insight"] = record["sources"][0]["evidence"]
         new["source_count"] = len(new["sources"])
+        engine.tariffs.resolve(new, [old, *contributions])
         candidate["records"][index] = new
         report["changed"] += 1
     candidate["generated_at"] = engine.now_iso()
