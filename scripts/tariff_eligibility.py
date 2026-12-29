@@ -16,6 +16,7 @@ STRUCTURED_VALIDATION_FAMILIES = frozenset({"mapareve", "osm", "ocm", "valencia_
 OCM_PUBLIC_USAGE_TYPE_IDS = frozenset({0, 1, 5})
 OCM_OPERATIONAL_STATUS_TYPE_IDS = frozenset({0, 10, 20, 50, 75})
 OCPI_PUBLIC_PARKING_RESTRICTIONS = frozenset({"EV_ONLY", "PLUGGED", "PUBLIC"})
+OCPI_LOCATION_ACCESS_KEYS = ("access_type", "access", "access_restriction", "access_restrictions")
 OCPI_ALLOWED_TARIFF_TYPES = frozenset({"", "REGULAR", "AD_HOC_PAYMENT"})
 OSM_PUBLIC_ACCESS_VALUES = frozenset({"yes", "public", "permissive", "designated"})
 OSM_NON_CAR_VEHICLE_KEYS = ("motorcycle", "bicycle", "bus", "hgv", "taxi", "scooter", "small_electric_vehicle")
@@ -87,7 +88,7 @@ def _checked_list(value: Any, *, allow_dict_wrap: bool = False) -> Tuple[List[An
 
 
 def safe_finite_price(value: Any) -> Optional[float]:
-    """Parse a non-negative finite float price using Python float() with full precision."""
+    """Parse a non-negative finite float price (dot/comma decimal & scientific) with full precision."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -100,7 +101,7 @@ def safe_finite_price(value: Any) -> Optional[float]:
         if not text or text[0] in "-−–—":
             return None
         try:
-            num = float(text)
+            num = float(text.replace(",", "."))
         except (OverflowError, ValueError):
             return None
     else:
@@ -234,31 +235,79 @@ def _parse_ocpi_parking_restrictions(value: Any) -> Tuple[Set[str], bool]:
     if value is None:
         return set(), False
     if isinstance(value, str):
-        tok = value.strip().upper()
-        return ({tok}, False) if tok and tok not in OCPI_PUBLIC_PARKING_RESTRICTIONS else (set(), False)
+        restricted = {
+            tok for part in value.split(";")
+            if (tok := part.strip().upper()) and tok not in OCPI_PUBLIC_PARKING_RESTRICTIONS
+        }
+        return restricted, False
     if isinstance(value, list):
         restricted, bad = set(), False
         for item in value:
             if not isinstance(item, str):
                 bad = True
                 continue
-            tok = item.strip().upper()
-            if tok and tok not in OCPI_PUBLIC_PARKING_RESTRICTIONS:
-                restricted.add(tok)
+            for part in item.split(";"):
+                tok = part.strip().upper()
+                if tok and tok not in OCPI_PUBLIC_PARKING_RESTRICTIONS:
+                    restricted.add(tok)
         return restricted, bad
     return set(), True
 
 
-def _parse_ocpi_location_access(row: Dict[str, Any]) -> Tuple[Optional[str], bool, bool]:
-    for key in ("access_type", "access"):
+def _collect_ocpi_access_tokens(value: Any) -> Tuple[Set[str], Set[str], bool]:
+    all_tokens: Set[str] = set()
+    restricted_tokens: Set[str] = set()
+    bad = False
+    if value is None:
+        return all_tokens, restricted_tokens, False
+    if isinstance(value, str):
+        for part in value.split(";"):
+            tok = part.strip().upper()
+            if tok:
+                all_tokens.add(tok)
+                if tok != "PUBLIC":
+                    restricted_tokens.add(tok)
+        return all_tokens, restricted_tokens, False
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                for part in item.split(";"):
+                    tok = part.strip().upper()
+                    if tok:
+                        all_tokens.add(tok)
+                        if tok != "PUBLIC":
+                            restricted_tokens.add(tok)
+            else:
+                bad = True
+        return all_tokens, restricted_tokens, bad
+    return all_tokens, restricted_tokens, True
+
+
+def _parse_ocpi_location_access(
+    row: Dict[str, Any],
+    *,
+    keys: Iterable[str] = OCPI_LOCATION_ACCESS_KEYS,
+) -> Tuple[Optional[str], List[str], bool, bool]:
+    """Monotonic union across ALL present OCPI access keys without short-circuiting."""
+    all_tokens: Set[str] = set()
+    restricted_tokens: Set[str] = set()
+    bad = False
+    for key in keys:
         if key not in row or row[key] is None:
             continue
-        val = row[key]
-        if isinstance(val, str):
-            tok = val.strip().upper()
-            return (tok or None), bool(tok and tok != "PUBLIC"), False
-        return None, True, True
-    return None, False, False
+        toks, restr, key_bad = _collect_ocpi_access_tokens(row[key])
+        all_tokens.update(toks)
+        restricted_tokens.update(restr)
+        if key_bad:
+            bad = True
+    is_restricted = bool(restricted_tokens or bad)
+    if restricted_tokens:
+        primary: Optional[str] = sorted(restricted_tokens)[0]
+    elif all_tokens:
+        primary = sorted(all_tokens)[0]
+    else:
+        primary = None
+    return primary, sorted(all_tokens), is_restricted, bad
 
 
 def _has_nonempty_restrictions(value: Any) -> Tuple[bool, bool]:
@@ -274,6 +323,7 @@ def summarize_ocpi_location(row: Any) -> Dict[str, Any]:
     summary: Dict[str, Any] = {
         "energy_prices": [], "eligible_energy_prices": [], "ineligible_energy_prices": [],
         "currencies": [], "tariff_types": [], "parking_restrictions": [], "location_access": None,
+        "location_access_values": [], "has_location_access_restriction": False,
         "all_evses_restricted": False, "has_tariff_restrictions": False, "has_non_energy_fee": False,
         "has_non_eur_currency": False, "has_restricted_tariff_type": False,
         "has_malformed_structure": False, "tariff_exclusion_reasons": [],
@@ -294,8 +344,10 @@ def summarize_ocpi_location(row: Any) -> Dict[str, Any]:
         summary["has_malformed_structure"] = True
         target.add("ocpi_malformed_structure")
 
-    loc_access, loc_acc_restr, loc_acc_bad = _parse_ocpi_location_access(row)
+    loc_access, loc_access_values, loc_acc_restr, loc_acc_bad = _parse_ocpi_location_access(row)
     summary["location_access"] = loc_access
+    summary["location_access_values"] = loc_access_values
+    summary["has_location_access_restriction"] = bool(loc_acc_restr or loc_acc_bad)
     if loc_acc_restr or loc_acc_bad:
         tariff_reasons.add("ocpi_access_restricted")
         if loc_acc_bad:
@@ -322,7 +374,12 @@ def summarize_ocpi_location(row: Any) -> Dict[str, Any]:
         parking_restrictions.update(evse_pr)
         if evse_pr_bad:
             summary["has_malformed_structure"] = True
-        evse_restricted = bool(evse_pr or evse_pr_bad or loc_pr or loc_pr_bad or loc_acc_restr)
+        _, _, evse_acc_restr, evse_acc_bad = _parse_ocpi_location_access(evse)
+        if evse_acc_bad:
+            summary["has_malformed_structure"] = True
+        evse_restricted = bool(
+            evse_pr or evse_pr_bad or evse_acc_restr or evse_acc_bad or loc_pr or loc_pr_bad or loc_acc_restr or loc_acc_bad
+        )
         if evse_restricted:
             restricted_evse_count += 1
 
@@ -348,7 +405,7 @@ def summarize_ocpi_location(row: Any) -> Dict[str, Any]:
                 quote_reasons: Set[str] = set()
                 if evse_pr or evse_pr_bad or loc_pr or loc_pr_bad:
                     quote_reasons.add("ocpi_parking_restriction")
-                if loc_acc_restr:
+                if loc_acc_restr or loc_acc_bad or evse_acc_restr or evse_acc_bad:
                     quote_reasons.add("ocpi_access_restricted")
 
                 curr = _as_str(tariff.get("currency")).upper()
@@ -731,20 +788,37 @@ def extract_site_access_restrictions(record: Any) -> List[str]:
             all_r = ocpi_summary.get("all_evses_restricted")
             if all_r is True or (all_r is not None and not isinstance(all_r, bool)):
                 reasons.add("ocpi_parking_restriction")
-            loc_acc = ocpi_summary.get("location_access")
-            if loc_acc is not None and (not isinstance(loc_acc, str) or (loc_acc.strip() and loc_acc.strip().upper() != "PUBLIC")):
+            has_loc_acc_restr = ocpi_summary.get("has_location_access_restriction")
+            if has_loc_acc_restr is True or (has_loc_acc_restr is not None and not isinstance(has_loc_acc_restr, bool)):
                 reasons.add("ocpi_access_restricted")
+            loc_acc = ocpi_summary.get("location_access")
+            if loc_acc is not None:
+                _, loc_restr, loc_bad = _collect_ocpi_access_tokens(loc_acc)
+                if loc_restr or loc_bad:
+                    reasons.add("ocpi_access_restricted")
+            loc_acc_vals = ocpi_summary.get("location_access_values")
+            if loc_acc_vals is not None:
+                if not isinstance(loc_acc_vals, list):
+                    reasons.add("ocpi_access_restricted")
+                else:
+                    _, vals_restr, vals_bad = _collect_ocpi_access_tokens(loc_acc_vals)
+                    if vals_restr or vals_bad:
+                        reasons.add("ocpi_access_restricted")
 
     if raw.get("parking_restrictions") is not None:
         pr, pr_bad = _parse_ocpi_parking_restrictions(raw["parking_restrictions"])
         if pr or pr_bad:
             reasons.add("ocpi_parking_restriction")
-    if raw.get("access_type") is not None:
-        _, acc_restr, acc_bad = _parse_ocpi_location_access(raw)
+    if any(raw.get(k) is not None for k in ("access_type", "access_restriction", "access_restrictions")):
+        _, _, acc_restr, acc_bad = _parse_ocpi_location_access(
+            raw, keys=("access_type", "access_restriction", "access_restrictions"),
+        )
         if acc_restr or acc_bad:
             reasons.add("ocpi_access_restricted")
     if raw.get("evses") is not None:
         evse_summary = summarize_ocpi_location(raw)
+        if evse_summary["has_location_access_restriction"]:
+            reasons.add("ocpi_access_restricted")
         if evse_summary["all_evses_restricted"] or evse_summary["has_malformed_structure"]:
             reasons.add("ocpi_parking_restriction")
 
@@ -798,6 +872,8 @@ def _check_tariff_details(tariff_details: Any, reasons: Set[str]) -> None:
     for comp in comps:
         if not isinstance(comp, dict):
             reasons.add("malformed_tariff_components")
+        elif comp.get("type") is not None and not isinstance(comp.get("type"), str):
+            reasons.add("malformed_tariff_components")
         elif _as_str(comp.get("type")).upper() in {"TIME", "MINIMUM", "FLAT", "PARKING_TIME"}:
             amt = safe_finite_price(comp.get("price") if "price" in comp else comp.get("amount"))
             if amt is None or amt > 0.0:
@@ -813,9 +889,11 @@ def _validate_ocpi_summary_for_price(summary: Any, price: float, reasons: Set[st
     list_fields = (
         "energy_prices", "eligible_energy_prices", "ineligible_energy_prices",
         "currencies", "tariff_types", "parking_restrictions", "tariff_exclusion_reasons",
+        "location_access_values",
     )
     bool_fields = (
-        "all_evses_restricted", "has_tariff_restrictions", "has_non_energy_fee",
+        "all_evses_restricted", "has_location_access_restriction",
+        "has_tariff_restrictions", "has_non_energy_fee",
         "has_non_eur_currency", "has_restricted_tariff_type", "has_malformed_structure",
     )
     if any(summary.get(f) is not None and not isinstance(summary[f], list) for f in list_fields) or any(
@@ -827,9 +905,18 @@ def _validate_ocpi_summary_for_price(summary: Any, price: float, reasons: Set[st
         reasons.add("ocpi_malformed_structure")
     if summary.get("all_evses_restricted"):
         reasons.add("ocpi_parking_restriction")
-    loc_acc = summary.get("location_access")
-    if loc_acc is not None and (not isinstance(loc_acc, str) or (loc_acc.strip() and loc_acc.strip().upper() != "PUBLIC")):
+    if summary.get("has_location_access_restriction"):
         reasons.add("ocpi_access_restricted")
+    loc_acc = summary.get("location_access")
+    if loc_acc is not None:
+        _, loc_restr, loc_bad = _collect_ocpi_access_tokens(loc_acc)
+        if loc_restr or loc_bad:
+            reasons.add("ocpi_access_restricted")
+    loc_acc_vals = summary.get("location_access_values")
+    if loc_acc_vals is not None:
+        _, vals_restr, vals_bad = _collect_ocpi_access_tokens(loc_acc_vals)
+        if vals_restr or vals_bad:
+            reasons.add("ocpi_access_restricted")
     for ttype in summary.get("tariff_types") or []:
         if not isinstance(ttype, str):
             reasons.add("ocpi_malformed_structure")
@@ -959,6 +1046,66 @@ def _validate_valencia_raw_for_price(raw: Dict[str, Any], price: float, reasons:
             reasons.add("valencia_price_not_verified")
 
 
+def _extract_osm_url_identity(url: str) -> Optional[Tuple[str, int]]:
+    if not url:
+        return None
+    try:
+        parsed_url = urllib.parse.urlsplit(url if "://" in url else f"//{url}")
+    except ValueError:
+        return None
+    if not _host_matches((parsed_url.hostname or "").strip(".").casefold(), "openstreetmap.org"):
+        return None
+    m = re.fullmatch(r"/(node|way|relation)/(\d+)/?", parsed_url.path or "", re.I)
+    if not m:
+        return None
+    oid, bad = _safe_int_id(m.group(2))
+    if bad or oid is None or oid <= 0:
+        return None
+    return m.group(1).lower(), oid
+
+
+def _extract_osm_raw_identity(raw: Dict[str, Any]) -> Optional[Tuple[str, int]]:
+    osm_type = raw.get("osm_type")
+    if not isinstance(osm_type, str):
+        return None
+    otype = osm_type.strip().lower()
+    if otype not in {"node", "way", "relation"}:
+        return None
+    oid, bad = _safe_int_id(raw.get("osm_id"))
+    if bad or oid is None or oid <= 0:
+        return None
+    return otype, oid
+
+
+def _extract_ocm_url_id(url: str) -> Optional[int]:
+    if not url:
+        return None
+    try:
+        parsed_url = urllib.parse.urlsplit(url if "://" in url else f"//{url}")
+    except ValueError:
+        return None
+    if not _host_matches((parsed_url.hostname or "").strip(".").casefold(), "openchargemap.io", "openchargemap.org"):
+        return None
+    ids = urllib.parse.parse_qs(parsed_url.query).get("id") or []
+    if ids:
+        if len(ids) != 1:
+            return None
+        oid, bad = _safe_int_id(ids[0])
+        return None if (bad or oid is None or oid <= 0) else oid
+    m = re.fullmatch(r"/site/poi/details/(\d+)/?", parsed_url.path or "", re.I)
+    if m:
+        oid, bad = _safe_int_id(m.group(1))
+        return None if (bad or oid is None or oid <= 0) else oid
+    return None
+
+
+def _extract_ocm_raw_id(raw: Dict[str, Any]) -> Optional[int]:
+    oid, bad = _safe_int_id(raw.get("ID"))
+    if bad or oid is None or oid <= 0:
+        return None
+    return oid
+
+
 def _claim_identity(claim: Dict[str, Any], fallback_record: Optional[Dict[str, Any]] = None) -> Tuple[str, str, Optional[float]]:
     cc = claim.get("charge_claim") if isinstance(claim.get("charge_claim"), dict) else {}
     source = _as_str(cc.get("source")) or _as_str(claim.get("source"))
@@ -1037,52 +1184,54 @@ def evaluate_claim(claim: Any, *, record: Optional[Dict[str, Any]] = None) -> Tu
     if family == "mapareve":
         if "ocpi_tariff_summary" in claim_raw:
             _validate_ocpi_summary_for_price(claim_raw.get("ocpi_tariff_summary"), price, reasons)
-        elif record_family == "mapareve" and "ocpi_tariff_summary" in record_raw:
+        elif record_family == "mapareve" and record_matches_claim and "ocpi_tariff_summary" in record_raw:
             _validate_ocpi_summary_for_price(record_raw.get("ocpi_tariff_summary"), price, reasons)
-        elif record_family == "mapareve" and "evses" in record_raw:
+        elif record_family == "mapareve" and record_matches_claim and "evses" in record_raw:
             _validate_ocpi_summary_for_price(summarize_ocpi_location(record_raw), price, reasons)
         else:
             reasons.add("missing_structured_tariff_evidence")
     elif family == "osm":
-        osm_url_id = None
-        if url:
-            try:
-                parsed_url = urllib.parse.urlsplit(url if "://" in url else f"//{url}")
-            except ValueError:
-                parsed_url = None
-            if parsed_url and _host_matches((parsed_url.hostname or "").strip(".").casefold(), "openstreetmap.org"):
-                m = re.fullmatch(r"/(?:node|way|relation)/(\d+)/?", parsed_url.path or "", re.I)
-                if m:
-                    osm_url_id = m.group(1)
-        id_ok = record_raw.get("osm_id") is None or osm_url_id is None or osm_url_id == str(record_raw.get("osm_id"))
-        if any(k in claim_raw for k in ("fee", "charge", "fee:conditional")):
-            _validate_osm_raw_for_price(claim_raw, price, reasons)
-        elif id_ok:
-            _validate_osm_raw_for_price(record_raw, price, reasons)
+        osm_url_ident = _extract_osm_url_identity(url)
+        if any(k in claim_raw for k in ("fee", "charge", "fee:conditional", "charge:conditional")):
+            claim_raw_ident = _extract_osm_raw_identity(claim_raw)
+            if osm_url_ident is not None and claim_raw_ident is not None and osm_url_ident == claim_raw_ident:
+                _validate_osm_raw_for_price(claim_raw, price, reasons)
+            else:
+                reasons.add("missing_structured_tariff_evidence")
         else:
-            reasons.add("missing_structured_tariff_evidence")
+            record_raw_ident = _extract_osm_raw_identity(record_raw)
+            if (
+                record_family == "osm"
+                and osm_url_ident is not None
+                and record_raw_ident is not None
+                and osm_url_ident == record_raw_ident
+            ):
+                _validate_osm_raw_for_price(record_raw, price, reasons)
+            else:
+                reasons.add("missing_structured_tariff_evidence")
     elif family == "ocm":
-        ocm_url_id = None
-        if url:
-            try:
-                parsed_url = urllib.parse.urlsplit(url if "://" in url else f"//{url}")
-            except ValueError:
-                parsed_url = None
-            if parsed_url:
-                ids = urllib.parse.parse_qs(parsed_url.query).get("id") or []
-                if ids and ids[0].isdigit():
-                    ocm_url_id = ids[0]
-        id_ok = record_raw.get("ID") is None or ocm_url_id is None or ocm_url_id == str(record_raw.get("ID"))
+        ocm_url_id = _extract_ocm_url_id(url)
         if "UsageCost" in claim_raw:
-            _validate_ocm_raw_for_price(claim_raw, price, reasons)
-        elif id_ok:
-            _validate_ocm_raw_for_price(record_raw, price, reasons)
+            claim_ocm_id = _extract_ocm_raw_id(claim_raw)
+            if ocm_url_id is not None and claim_ocm_id is not None and ocm_url_id == claim_ocm_id:
+                _validate_ocm_raw_for_price(claim_raw, price, reasons)
+            else:
+                reasons.add("missing_structured_tariff_evidence")
         else:
-            reasons.add("missing_structured_tariff_evidence")
+            record_ocm_id = _extract_ocm_raw_id(record_raw)
+            if (
+                record_family == "ocm"
+                and ocm_url_id is not None
+                and record_ocm_id is not None
+                and ocm_url_id == record_ocm_id
+            ):
+                _validate_ocm_raw_for_price(record_raw, price, reasons)
+            else:
+                reasons.add("missing_structured_tariff_evidence")
     elif family == "valencia_opendata":
         if any(k in claim_raw for k in ("valencia_tariff_summary", "items")):
             _validate_valencia_raw_for_price(claim_raw, price, reasons)
-        elif record_family == "valencia_opendata":
+        elif record_family == "valencia_opendata" and record_matches_claim:
             _validate_valencia_raw_for_price(record_raw, price, reasons)
         else:
             reasons.add("missing_structured_tariff_evidence")
@@ -1091,7 +1240,10 @@ def evaluate_claim(claim: Any, *, record: Optional[Dict[str, Any]] = None) -> Tu
             record_matches_claim and isinstance(record.get("tariff_details"), dict)
         )
         if not has_detail:
-            basis = _as_str(claim_raw.get("tariff_basis") or (record_raw.get("tariff_basis") if record_family == "canarias_te_recarga" else ""))
+            basis = _as_str(
+                claim_raw.get("tariff_basis")
+                or (record_raw.get("tariff_basis") if record_family == "canarias_te_recarga" and record_matches_claim else "")
+            )
             if basis in {"popup_hourly_price", "popup_conditional_gratis", "no_tariff_evidence"}:
                 reasons.add(f"canarias_{basis}")
 

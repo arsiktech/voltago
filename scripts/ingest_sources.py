@@ -375,7 +375,9 @@ def raw_timestamp_value(value: Any) -> Optional[str]:
     return str(value)
 
 
-def raw_last_seen(raw: Dict[str, Any]) -> Optional[str]:
+def raw_last_seen(raw: Any) -> Optional[str]:
+    if not isinstance(raw, dict):
+        return None
     for key in ("LastVerified", "DateLastVerified", "DateLastStatusUpdate", "DateLastConfirmed", "last_seen", "lastSeen", "last_used_time", "lastUsedTime", "updated_at", "updatedAt", "creation_date", "osm_last_modified"):
         value = raw_timestamp_value(raw.get(key))
         if value:
@@ -887,7 +889,7 @@ def source_integration_profile(source: str, reliability: str, status: str, raw: 
 
 
 def location_claim_for(item: Dict[str, Any]) -> Dict[str, Any]:
-    raw = item.get("raw") or {}
+    raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
     source = str(item.get("source") or "Source")
     source_l = source.lower()
     coordinate_source = str(raw.get("coordinate_source") or "").strip().lower()
@@ -949,8 +951,10 @@ def location_claim_for(item: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def hardware_claim_for(item: Dict[str, Any]) -> Dict[str, Any]:
-    connectors = [c for c in item.get("connectors") or [] if isinstance(c, dict)]
-    labels = sorted(connector_labels_from_rows(connectors) if connectors else list(item.get("connector_labels") or []))
+    raw_conns = item.get("connectors")
+    connectors = [c for c in raw_conns if isinstance(c, dict)] if isinstance(raw_conns, list) else []
+    raw_labels = item.get("connector_labels")
+    labels = sorted(connector_labels_from_rows(connectors) if connectors else ([str(x) for x in raw_labels if isinstance(x, str)] if isinstance(raw_labels, list) else []))
     port_count = item.get("total_evse") or item.get("connector_count")
     if port_count is None and connectors:
         unknown_source_quantity = any(c.get("count") is None and
@@ -961,14 +965,15 @@ def hardware_claim_for(item: Dict[str, Any]) -> Dict[str, Any]:
     max_power = item.get("max_power_kw")
     if max_power is None and connector_powers:
         max_power = max(connector_powers)
-    integration = item.get("source_integration") or {}
+    integration = item.get("source_integration") if isinstance(item.get("source_integration"), dict) else {}
     source_url = item.get("source_url")
     source_name = item.get("source")
     for connector in connectors:
         if connector.get("source_url"):
             source_url = connector.get("source_url")
             break
-    for source in item.get("sources") or []:
+    raw_sources = item.get("sources")
+    for source in raw_sources if isinstance(raw_sources, list) else []:
         if (
             isinstance(source, dict)
             and str(source.get("url") or "").rstrip("/") == str(source_url or "").rstrip("/")
@@ -995,8 +1000,8 @@ def hardware_claim_for(item: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def access_claim_for(item: Dict[str, Any]) -> Dict[str, Any]:
-    access = item.get("access") or {}
-    parking = item.get("parking") or {}
+    access = item.get("access") if isinstance(item.get("access"), dict) else {}
+    parking = item.get("parking") if isinstance(item.get("parking"), dict) else {}
     source = item.get("source")
     url = item.get("source_url")
     ownership = parking.get("ownership")
@@ -1016,12 +1021,14 @@ def access_claim_for(item: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def merge_source_integration(items: Iterable[Dict[str, Any]], base: Dict[str, Any]) -> Dict[str, Any]:
-    profile = dict(base.get("source_integration") or {})
+    profile = dict(base.get("source_integration")) if isinstance(base.get("source_integration"), dict) else {}
     modes = []
     station_status_fields = bool(profile.get("station_status_fields"))
     connector_status_fields = bool(profile.get("connector_status_fields"))
     for item in items:
-        integration = item.get("source_integration") or {}
+        if not isinstance(item, dict):
+            continue
+        integration = item.get("source_integration") if isinstance(item.get("source_integration"), dict) else {}
         mode = integration.get("mode")
         if mode and mode not in modes:
             modes.append(mode)
@@ -3629,8 +3636,11 @@ def oldest_contributing_source_timestamp(items: Iterable[Dict[str, Any]]) -> Opt
     """
     candidates: List[Tuple[datetime, str]] = []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         values = [item.get("source_fetched_at")]
-        for source in item.get("sources") or []:
+        raw_sources = item.get("sources")
+        for source in raw_sources if isinstance(raw_sources, list) else []:
             if isinstance(source, dict):
                 values.extend((source.get("source_fetched_at"), source.get("fetched_at")))
         for value in values:
@@ -3652,7 +3662,10 @@ def merge_connector_rows(items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]
     merged: List[Dict[str, Any]] = []
     seen = set()
     for item in items:
-        for connector in item.get("connectors") or []:
+        if not isinstance(item, dict):
+            continue
+        raw_conns = item.get("connectors")
+        for connector in raw_conns if isinstance(raw_conns, list) else []:
             if not isinstance(connector, dict):
                 continue
             key = (
@@ -3677,17 +3690,17 @@ def connector_inventory_items(items: Iterable[Dict[str, Any]], base: Dict[str, A
     Lidl/Consum), adopt the most reliable corroborating exact connector inventory
     instead of summing multiple source families as extra physical ports.
     """
-    item_list = list(items)
-    candidates = [item for item in item_list if item.get("connectors")]
+    item_list = [item for item in items if isinstance(item, dict)]
+    candidates = [item for item in item_list if isinstance(item.get("connectors"), list) and item["connectors"]]
     if not candidates:
         return item_list
     candidates.sort(
         key=lambda item: (
-            1 if (item.get("raw") or {}).get("official_hardware_inventory") else 0,
-            1 if any(fnum(connector.get("power_kw")) is not None for connector in item.get("connectors") or []) else 0,
+            1 if (item.get("raw") if isinstance(item.get("raw"), dict) else {}).get("official_hardware_inventory") else 0,
+            1 if any(isinstance(connector, dict) and fnum(connector.get("power_kw")) is not None for connector in item["connectors"]) else 0,
             RELIABILITY_RANK.get(item.get("reliability"), 50),
             1 if record_source_family(item) == record_source_family(base) else 0,
-            sum(count_int(connector.get("count")) for connector in item.get("connectors") or []),
+            sum(count_int(connector.get("count")) for connector in item["connectors"] if isinstance(connector, dict)),
         ),
         reverse=True,
     )
@@ -3698,7 +3711,8 @@ def connector_inventory_items(items: Iterable[Dict[str, Any]], base: Dict[str, A
 def preserved_location_claim(items: Iterable[Dict[str, Any]], base: Dict[str, Any]) -> Dict[str, Any]:
     for item in items:
         if (
-            (item.get("raw") or {}).get("preserve_location_claim")
+            isinstance(item, dict)
+            and (item.get("raw") if isinstance(item.get("raw"), dict) else {}).get("preserve_location_claim")
             and isinstance(item.get("location_claim"), dict)
         ):
             return dict(item["location_claim"])
@@ -3716,9 +3730,10 @@ def price_evidence_is_current_for_official_lead(
         return True
     if record_source_family(candidate) != "openchargemap":
         return True
-    timestamp = raw_last_seen(candidate.get("raw") or {})
+    timestamp = raw_last_seen(candidate.get("raw"))
     if timestamp is None:
-        for source in candidate.get("sources") or []:
+        raw_sources = candidate.get("sources")
+        for source in raw_sources if isinstance(raw_sources, list) else []:
             if isinstance(source, dict):
                 timestamp = raw_timestamp_value(source.get("source_last_updated"))
                 if timestamp:
@@ -3757,8 +3772,9 @@ def reject_suspicious_openchargemap_coordinate_clusters(
     rejected = {
         id(item)
         for item in record_list
-        if record_source_family(item) == "openchargemap"
-        and str((item.get("raw") or {}).get("ID")) in OPENCHARGEMAP_QUARANTINED_IDS
+        if isinstance(item, dict)
+        and record_source_family(item) == "openchargemap"
+        and str((item.get("raw") if isinstance(item.get("raw"), dict) else {}).get("ID")) in OPENCHARGEMAP_QUARANTINED_IDS
     }
     groups: Dict[Tuple[int, int], List[Dict[str, Any]]] = defaultdict(list)
     for item in record_list:
@@ -3806,7 +3822,11 @@ def merge_media(items: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     photos: List[Dict[str, Any]] = []
     seen = set()
     for item in items:
-        for photo in ((item.get("media") or {}).get("photos") or []):
+        if not isinstance(item, dict):
+            continue
+        media = item.get("media") if isinstance(item.get("media"), dict) else {}
+        raw_photos = media.get("photos")
+        for photo in raw_photos if isinstance(raw_photos, list) else []:
             if not isinstance(photo, dict):
                 continue
             url = photo.get("url")
@@ -3829,11 +3849,18 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
         from canarias_details import page_identity_matches
     candidates = []
     for item in items:
-        raw = item.get("raw") or {}
-        carried = item.get("source_details_evidence") or {}
-        overlay = item.get("canarias_detail_evidence") or {}
-        detail = raw.get("detail") or overlay.get("detail") or carried.get("identity")
-        if not item.get("source_details") or not detail or not page_identity_matches(base, detail)[0]:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+        carried = item.get("source_details_evidence") if isinstance(item.get("source_details_evidence"), dict) else {}
+        overlay = item.get("canarias_detail_evidence") if isinstance(item.get("canarias_detail_evidence"), dict) else {}
+        detail = raw.get("detail") if isinstance(raw.get("detail"), dict) else (
+            overlay.get("detail") if isinstance(overlay.get("detail"), dict) else (
+                carried.get("identity") if isinstance(carried.get("identity"), dict) else None
+            )
+        )
+        source_details = item.get("source_details")
+        if not isinstance(source_details, dict) or not source_details or not detail or not page_identity_matches(base, detail)[0]:
             continue
         # A canonical row can keep another source's raw payload. Carry only the
         # correlated station identity and original fetch facts separately, so a
@@ -3843,18 +3870,20 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
         if isinstance(detail.get("coordinates"), dict):
             identity["coordinates"] = dict(detail["coordinates"])
         proof = {"identity": identity,
-                 "source_url": item["source_details"].get("source_url") or detail.get("source_url")}
-        fetch = raw.get("detail_fetch") or overlay.get("fetch") or {}
+                 "source_url": source_details.get("source_url") or detail.get("source_url")}
+        fetch = raw.get("detail_fetch") if isinstance(raw.get("detail_fetch"), dict) else (
+            overlay.get("fetch") if isinstance(overlay.get("fetch"), dict) else {}
+        )
         fetched_at = fetch.get("fetched_at") or carried.get("fetched_at")
         if fetched_at:
             proof["fetched_at"] = fetched_at
-        cache = fetch.get("cache") or {}
+        cache = fetch.get("cache") if isinstance(fetch.get("cache"), dict) else {}
         for key in ("stale", "fallback"):
             if key in cache:
                 proof[key] = cache[key]
             elif key in carried:
                 proof[key] = carried[key]
-        tariff = item.get("tariff_details") or {}
+        tariff = item.get("tariff_details") if isinstance(item.get("tariff_details"), dict) else {}
         if proof.get("stale"):
             tariff = {}
         # A metadata-only row cannot hide a known hourly/session condition.
@@ -3864,7 +3893,8 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
     if not candidates:
         return
     _, item, tariff, proof = max(candidates, key=lambda candidate: candidate[0])
-    base["source_details"] = {**item["source_details"], "notes": list(item["source_details"].get("notes") or [])}
+    raw_notes = item["source_details"].get("notes")
+    base["source_details"] = {**item["source_details"], "notes": list(raw_notes) if isinstance(raw_notes, list) else []}
     base["source_details_evidence"] = proof
     if base.get("price_min") == 0 and item.get("price_min") is None and tariff_has_conditions_or_cost(tariff):
         base["price_min"] = None
@@ -3874,29 +3904,50 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
             base.pop(key, None)
     if base.get("price_min") is None and tariff:
         base["tariff_details"] = tariff
-    elif tariff and (base.get("charge_claim") or {}).get("source") != item.get("source"):
-        base["source_details"]["notes"].append("Canarias te recarga tariff: " + tariff.get("text", ""))
+    elif tariff and (base.get("charge_claim") if isinstance(base.get("charge_claim"), dict) else {}).get("source") != item.get("source"):
+        base["source_details"]["notes"].append("Canarias te recarga tariff: " + str(tariff.get("text") or ""))
 
 
-def tariff_has_conditions_or_cost(tariff: Dict[str, Any]) -> bool:
-    return bool(tariff.get("conditions")) or any(
-        c.get("type") in {"TIME", "MINIMUM", "FLAT"} and (fnum(c.get("price")) or 0) > 0
-        for c in tariff.get("components") or [])
+def tariff_has_conditions_or_cost(tariff: Any) -> bool:
+    if not isinstance(tariff, dict):
+        return False
+    conds = tariff.get("conditions")
+    if isinstance(conds, list):
+        if any(bool(item) for item in conds):
+            return True
+    elif conds:
+        return True
+    comps = tariff.get("components")
+    if not isinstance(comps, list):
+        return False
+    for c in comps:
+        if not isinstance(c, dict):
+            continue
+        ctype = c.get("type")
+        if isinstance(ctype, str) and ctype.upper() in {"TIME", "MINIMUM", "FLAT"}:
+            amt = safe_finite_price(c.get("price"))
+            if amt is not None and amt > 0:
+                return True
+    return False
 
 
 def record_merged_ids(base: Dict[str, Any], items: Iterable[Dict[str, Any]]) -> None:
     """Keep the ids of rows folded into this pin, so a refresh can show where they went."""
-    items = list(items)
+    items = [item for item in items if isinstance(item, dict)]
     claims = []
     for item in items:
-        for claim in item.get("price_evidence") or []:
+        raw_ev = item.get("price_evidence")
+        for claim in raw_ev if isinstance(raw_ev, list) else []:
             if isinstance(claim, dict) and claim not in claims:
                 claims.append(claim)
     if claims:
         base["price_evidence"] = claims
-    merged_ids = set(base.get("merged_ids") or [])
+    base_merged = base.get("merged_ids")
+    merged_ids = set(x for x in base_merged if isinstance(x, str)) if isinstance(base_merged, list) else set()
     for item in items:
-        merged_ids.update(item.get("merged_ids") or [])
+        item_merged = item.get("merged_ids")
+        if isinstance(item_merged, list):
+            merged_ids.update(x for x in item_merged if isinstance(x, str))
         if item.get("id") and item["id"] != base.get("id"):
             merged_ids.add(item["id"])
     merged_ids.discard(base.get("id"))
@@ -3908,11 +3959,14 @@ def record_merged_ids(base: Dict[str, Any], items: Iterable[Dict[str, Any]]) -> 
     # on the pin. Without them a row folded into a pin from another source family shares no
     # identifier with the pin, and the refresh's zero-missing-ID gate cannot prove the merge.
     own = identity_keys({k: v for k, v in base.items() if k != "merged_source_identifiers"})
-    carried = {tuple(k) for k in base.get("merged_source_identifiers") or []}
+    raw_carried = base.get("merged_source_identifiers")
+    carried = {tuple(k) for k in raw_carried if isinstance(k, (list, tuple))} if isinstance(raw_carried, list) else set()
     for item in items:
         if item is base or item.get("id") == base.get("id"):
             continue
-        carried.update(tuple(k) for k in item.get("merged_source_identifiers") or [])
+        item_msi = item.get("merged_source_identifiers")
+        if isinstance(item_msi, list):
+            carried.update(tuple(k) for k in item_msi if isinstance(k, (list, tuple)))
         carried.update(identity_keys(item))
     carried -= own
     if carried:
@@ -3932,24 +3986,29 @@ def dedupe(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     groups: Dict[Tuple[int, int, str], List[Dict[str, Any]]] = defaultdict(list)
     regional_sources = {meta["source"] for meta in REGIONAL_OPEN_DATA.values()}
     for r in records:
+        if not isinstance(r, dict):
+            continue
         # A regional registry can list two operators at one spot; keep them apart here and
         # leave cross-source matching to merge_cross_source_duplicates' identity checks.
-        separate = (normalized_identity_text((r.get("raw") or {}).get("operator") or "")
+        r_raw = r.get("raw") if isinstance(r.get("raw"), dict) else {}
+        separate = (normalized_identity_text(r_raw.get("operator") or "")
                     if r.get("source") in regional_sources else "")
         groups[(round(r["lat"] * 10000), round(r["lon"] * 10000), separate)].append(r)
     merged = []
     rank = RELIABILITY_RANK
     parking_rank = PARKING_KIND_RANK
     for _, items in groups.items():
-        items.sort(key=lambda r: (rank.get(r.get("reliability"), 50), 1 if r.get("is_free") else 0, len(r.get("sources", []))), reverse=True)
+        items.sort(key=lambda r: (rank.get(r.get("reliability"), 50), 1 if r.get("is_free") else 0, len(r["sources"]) if isinstance(r.get("sources"), list) else 0), reverse=True)
         base = dict(items[0])
         sources = []
         for it in items:
-            sources.extend(it.get("sources", []))
+            raw_srcs = it.get("sources")
+            if isinstance(raw_srcs, list):
+                sources.extend(s for s in raw_srcs if isinstance(s, dict))
         merge_charge_price(items, base, prefer_lower=True)
-        best_parking = max(items, key=lambda it: parking_rank.get(((it.get("parking") or {}).get("kind") or "unknown"), 0))
-        base_kind = ((base.get("parking") or {}).get("kind") or "unknown")
-        best_kind = ((best_parking.get("parking") or {}).get("kind") or "unknown")
+        best_parking = max(items, key=lambda it: parking_rank.get(((it.get("parking") if isinstance(it.get("parking"), dict) else {}).get("kind") or "unknown"), 0))
+        base_kind = ((base.get("parking") if isinstance(base.get("parking"), dict) else {}).get("kind") or "unknown")
+        best_kind = ((best_parking.get("parking") if isinstance(best_parking.get("parking"), dict) else {}).get("kind") or "unknown")
         if parking_rank.get(best_kind, 0) > parking_rank.get(base_kind, 0):
             base["parking"] = best_parking.get("parking")
             base["parking_claim"] = best_parking.get("parking_claim")
@@ -3976,19 +4035,20 @@ def dedupe(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         base["media"] = merge_media(items)
         merge_source_details(items, base)
         has_restricted_free = (
-            any(((item.get("access") or {}).get("level") == "restricted") for item in items)
-            or any(ACCESS_LIMIT_RE.search(s.get("evidence") or "") for s in sources)
+            any(((item.get("access") if isinstance(item.get("access"), dict) else {}).get("level") == "restricted") for item in items)
+            or any(ACCESS_LIMIT_RE.search(str(s.get("evidence") or "")) for s in sources)
         )
-        base["is_free"] = base.get("price_min") == 0 and not has_restricted_free
-        base["is_cheap"] = base.get("price_min") is not None and base["price_min"] <= 0.25
-        base["price_claim_type"] = price_claim_type_for(base.get("price_min"))
-        if has_restricted_free and base.get("price_min") == 0:
+        base_price = safe_finite_price(base.get("price_min"))
+        base["is_free"] = base_price == 0 and not has_restricted_free
+        base["is_cheap"] = base_price is not None and base_price <= 0.25
+        base["price_claim_type"] = price_claim_type_for(base_price)
+        if has_restricted_free and base_price == 0:
             base["price_claim_type"] = "access_limited_free"
-            if (base.get("access") or {}).get("level") != "restricted":
+            if (base.get("access") if isinstance(base.get("access"), dict) else {}).get("level") != "restricted":
                 base["access"] = {"level": "restricted", "label": "Access caveat", "note": "A source reports free charging but also access restrictions."}
-        charge_url = str(((base.get("charge_claim") or {}).get("url") or "")).rstrip("/")
-        parking_url = str(((base.get("parking_claim") or {}).get("url") or "")).rstrip("/")
-        parking_kind = ((base.get("parking") or {}).get("kind") or "unknown")
+        charge_url = str(((base.get("charge_claim") if isinstance(base.get("charge_claim"), dict) else {}).get("url") or "")).rstrip("/")
+        parking_url = str(((base.get("parking_claim") if isinstance(base.get("parking_claim"), dict) else {}).get("url") or "")).rstrip("/")
+        parking_kind = ((base.get("parking") if isinstance(base.get("parking"), dict) else {}).get("kind") or "unknown")
         charge_conflict = charge_price_conflict(items, base)
         if charge_conflict:
             base["claim_conflict"] = charge_conflict
@@ -4012,7 +4072,7 @@ def dedupe(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         base["site_access_restrictions"] = merge_site_access_restrictions([*items, base])
         base["resolved_tariff"] = evaluate_record_tariff(base)
         merged.append(base)
-    merged.sort(key=lambda r: (0 if r.get("is_free") else 1, -(r.get("confidence") or 0), r.get("price_min") if r.get("price_min") is not None else 999))
+    merged.sort(key=lambda r: (0 if r.get("is_free") else 1, -(r.get("confidence") or 0), p if (p := safe_finite_price(r.get("price_min"))) is not None else 999))
     return merged
 
 
@@ -4241,15 +4301,15 @@ def charge_price_candidates(items: Iterable[Dict[str, Any]]) -> List[Dict[str, A
         )
         existing["reference_eligible"] = elig
         existing["exclusion_reasons"] = reasons
-        if tariff.get("tariff_details") and not existing.get("tariff_details"):
-            existing["tariff_details"] = tariff["tariff_details"]
-        elif tariff.get("tariff_details") and existing.get("tariff_details"):
-            if tariff_has_conditions_or_cost(tariff["tariff_details"]) and not tariff_has_conditions_or_cost(existing["tariff_details"]):
+        if isinstance(tariff.get("tariff_details"), dict) and tariff["tariff_details"]:
+            if not isinstance(existing.get("tariff_details"), dict) or not existing["tariff_details"]:
                 existing["tariff_details"] = tariff["tariff_details"]
-        if tariff.get("pricing") and not existing.get("pricing"):
+            elif tariff_has_conditions_or_cost(tariff["tariff_details"]) and not tariff_has_conditions_or_cost(existing["tariff_details"]):
+                existing["tariff_details"] = tariff["tariff_details"]
+        if isinstance(tariff.get("pricing"), list) and tariff["pricing"] and not existing.get("pricing"):
             existing["pricing"] = list(tariff["pricing"])
-        old_ts = raw_last_seen(existing.get("raw") if isinstance(existing.get("raw"), dict) else {})
-        new_ts = raw_last_seen(tariff.get("raw") if isinstance(tariff.get("raw"), dict) else {})
+        old_ts = raw_last_seen(existing.get("raw"))
+        new_ts = raw_last_seen(tariff.get("raw"))
         if new_ts and (not old_ts or new_ts < old_ts):
             existing["raw"] = {"last_seen": new_ts}
 
@@ -4289,7 +4349,8 @@ def charge_price_candidates(items: Iterable[Dict[str, Any]]) -> List[Dict[str, A
         if record_source_family(candidate) == record_source_family(tariff):
             timestamp = raw_last_seen(candidate.get("raw") if isinstance(candidate.get("raw"), dict) else {})
         if timestamp is None:
-            for evidence in candidate.get("sources") or []:
+            cand_sources = candidate.get("sources")
+            for evidence in cand_sources if isinstance(cand_sources, list) else []:
                 if isinstance(evidence, dict) and str(evidence.get("url") or "").rstrip("/") == url.rstrip("/"):
                     timestamp = raw_timestamp_value(evidence.get("source_last_updated"))
                     if timestamp:
@@ -4329,7 +4390,7 @@ def charge_price_candidates(items: Iterable[Dict[str, Any]]) -> List[Dict[str, A
                 "source_url": claim.get("url"),
                 "charge_claim": dict(claim),
                 "free_condition": claim.get("summary") or "",
-                "sources": item.get("sources") or [],
+                "sources": item.get("sources") if isinstance(item.get("sources"), list) else [],
             }
             built_legacy = _build_tariff(legacy_candidate, parent_item=item, use_parent_raw=False)
             if built_legacy is not None and built_legacy[0] not in item_map:
@@ -4357,24 +4418,24 @@ def merge_charge_price(items: List[Dict[str, Any]], base: Dict[str, Any], *, pre
     else:
         # The candidates follow reliability-sorted input order; preserve the primary
         # tariff when there is no disagreement, or adopt the first eligible tariff.
-        primary_url = str((base.get("charge_claim") or {}).get("url") or base.get("source_url") or "").rstrip("/")
+        primary_url = str((base.get("charge_claim") if isinstance(base.get("charge_claim"), dict) else {}).get("url") or base.get("source_url") or "").rstrip("/")
         chosen = next((it for it in eligible if it["price_min"] == base.get("price_min")
                        and it["source_url"].rstrip("/") == primary_url), eligible[0])
     base["price_min"] = chosen["price_min"]
     base["charge_claim"] = chosen["charge_claim"]
     base["free_condition"] = chosen["free_condition"]
-    if chosen.get("pricing"):
+    if isinstance(chosen.get("pricing"), list) and chosen["pricing"]:
         base["pricing"] = list(chosen["pricing"])
     else:
         base.pop("pricing", None)
-    if chosen.get("tariff_details"):
+    if isinstance(chosen.get("tariff_details"), dict) and chosen["tariff_details"]:
         base["tariff_details"] = chosen["tariff_details"]
     else:
         base.pop("tariff_details", None)
 
 
 def charge_price_conflict(items: Iterable[Dict[str, Any]], base: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    items = list(items)
+    items = [item for item in items if isinstance(item, dict)]
     claims: List[Dict[str, Any]] = []
     seen = set()
     for item in charge_price_candidates(items):
@@ -4396,12 +4457,14 @@ def charge_price_conflict(items: Iterable[Dict[str, Any]], base: Dict[str, Any])
             "summary": claim.get("summary") or item.get("free_condition") or "",
         })
     conditional = next((item for item in items if item.get("price_min") is None
-                        and tariff_has_conditions_or_cost(item.get("tariff_details") or {})), None)
+                        and tariff_has_conditions_or_cost(item.get("tariff_details"))), None)
     if conditional and any(claim["price"] == 0 for claim in claims):
+        cond_td = conditional.get("tariff_details") if isinstance(conditional.get("tariff_details"), dict) else {}
+        cond_cc = conditional.get("charge_claim") if isinstance(conditional.get("charge_claim"), dict) else {}
         return {"level": "mixed_sources",
                 "summary": "A public source lists free energy, but another source publishes tariff conditions or additional charges. Confirm the current tariff before routing.",
-                "charge_url": (conditional.get("tariff_details") or {}).get("source_url")
-                or (conditional.get("charge_claim") or {}).get("url") or conditional.get("source_url"),
+                "charge_url": cond_td.get("source_url")
+                or cond_cc.get("url") or conditional.get("source_url"),
                 "alternate_charge_url": claims[0]["url"],
                 "charge_prices": [{"source": c["source"], "url": c["url"], "price_min": c["price"], "summary": c["summary"]} for c in claims]}
     if len(claims) < 2:
@@ -4410,7 +4473,7 @@ def charge_price_conflict(items: Iterable[Dict[str, Any]], base: Dict[str, Any])
     high = max(claims, key=lambda c: c["price"])
     if abs(high["price"] - low["price"]) <= 0.02:
         return None
-    base_url = str(((base.get("charge_claim") or {}).get("url") or base.get("source_url") or "")).rstrip("/")
+    base_url = str(((base.get("charge_claim") if isinstance(base.get("charge_claim"), dict) else {}).get("url") or base.get("source_url") or "")).rstrip("/")
     alternate = next((c for c in claims if c["url"] != base_url), high if high["url"] != base_url else low)
     return {
         "level": "mixed_sources",
@@ -4536,12 +4599,15 @@ def merge_cross_source_duplicates(records: List[Dict[str, Any]], *, radius_km: f
             merged.append(single)
             continue
         merge_count += len(items) - 1
-        items.sort(key=lambda r: (RELIABILITY_RANK.get(r.get("reliability"), 50), 1 if r.get("is_free") else 0, len(r.get("sources", []))), reverse=True)
+        items.sort(key=lambda r: (RELIABILITY_RANK.get(r.get("reliability"), 50), 1 if r.get("is_free") else 0, len(r["sources"]) if isinstance(r.get("sources"), list) else 0), reverse=True)
         base = dict(items[0])
         seen_srcs: Dict[Tuple[Any, Any], int] = {}
         srcs: List[Dict[str, Any]] = []
         for it in items:
-            for s in it.get("sources", []):
+            raw_srcs = it.get("sources")
+            for s in raw_srcs if isinstance(raw_srcs, list) else []:
+                if not isinstance(s, dict):
+                    continue
                 key = (s.get("name"), s.get("url"))
                 if key not in seen_srcs:
                     seen_srcs[key] = len(srcs)
@@ -4552,8 +4618,8 @@ def merge_cross_source_duplicates(records: List[Dict[str, Any]], *, radius_km: f
             if kw is not None and (base.get("max_power_kw") is None or kw > base["max_power_kw"]):
                 base["max_power_kw"] = kw
             # More specific parking knowledge wins (same rule as dedupe()).
-            it_kind = ((it.get("parking") or {}).get("kind") or "unknown")
-            base_kind = ((base.get("parking") or {}).get("kind") or "unknown")
+            it_kind = ((it.get("parking") if isinstance(it.get("parking"), dict) else {}).get("kind") or "unknown")
+            base_kind = ((base.get("parking") if isinstance(base.get("parking"), dict) else {}).get("kind") or "unknown")
             if PARKING_KIND_RANK.get(it_kind, 0) > PARKING_KIND_RANK.get(base_kind, 0):
                 base["parking"] = it.get("parking")
                 base["parking_claim"] = it.get("parking_claim") or base.get("parking_claim")
@@ -4579,24 +4645,26 @@ def merge_cross_source_duplicates(records: List[Dict[str, Any]], *, radius_km: f
         base["media"] = merge_media(items)
         merge_source_details(items, base)
         has_restricted_free = any(
-            ((item.get("access") or {}).get("level") == "restricted")
-            or any(ACCESS_LIMIT_RE.search(str(source.get("evidence") or "")) for source in item.get("sources", []) if isinstance(source, dict))
+            ((item.get("access") if isinstance(item.get("access"), dict) else {}).get("level") == "restricted")
+            or any(ACCESS_LIMIT_RE.search(str(source.get("evidence") or "")) for source in (item.get("sources") if isinstance(item.get("sources"), list) else []) if isinstance(source, dict))
             for item in items
         )
-        base["is_free"] = base.get("price_min") == 0 and not has_restricted_free
-        base["is_cheap"] = base.get("price_min") is not None and base["price_min"] <= 0.25
-        base["price_claim_type"] = price_claim_type_for(base.get("price_min"))
-        if has_restricted_free and base.get("price_min") == 0:
+        base_price = safe_finite_price(base.get("price_min"))
+        base["is_free"] = base_price == 0 and not has_restricted_free
+        base["is_cheap"] = base_price is not None and base_price <= 0.25
+        base["price_claim_type"] = price_claim_type_for(base_price)
+        if has_restricted_free and base_price == 0:
             base["price_claim_type"] = "access_limited_free"
-            if (base.get("access") or {}).get("level") != "restricted":
+            if (base.get("access") if isinstance(base.get("access"), dict) else {}).get("level") != "restricted":
                 base["access"] = {"level": "restricted", "label": "Access caveat", "note": "A source reports free charging but also access restrictions."}
         base["fast"] = bool(base.get("max_power_kw") and base["max_power_kw"] >= 43)
-        labels = list(base.get("connector_labels") or [])
+        raw_labels = base.get("connector_labels")
+        labels = list(raw_labels) if isinstance(raw_labels, list) else []
         base["tesla_ok"] = tesla_compat(labels)
         # Cross-source parking vs charge provenance may now differ — keep the conflict marker honest.
-        charge_url = str(((base.get("charge_claim") or {}).get("url") or "")).rstrip("/")
-        parking_url = str(((base.get("parking_claim") or {}).get("url") or "")).rstrip("/")
-        parking_kind = ((base.get("parking") or {}).get("kind") or "unknown")
+        charge_url = str(((base.get("charge_claim") if isinstance(base.get("charge_claim"), dict) else {}).get("url") or "")).rstrip("/")
+        parking_url = str(((base.get("parking_claim") if isinstance(base.get("parking_claim"), dict) else {}).get("url") or "")).rstrip("/")
+        parking_kind = ((base.get("parking") if isinstance(base.get("parking"), dict) else {}).get("kind") or "unknown")
         charge_conflict = charge_price_conflict(items, base)
         if charge_conflict:
             base["claim_conflict"] = charge_conflict
@@ -4621,7 +4689,7 @@ def merge_cross_source_duplicates(records: List[Dict[str, Any]], *, radius_km: f
         base["resolved_tariff"] = evaluate_record_tariff(base)
         merged.append(base)
 
-    merged.sort(key=lambda r: (0 if r.get("is_free") else 1, -(r.get("confidence") or 0), r.get("price_min") if r.get("price_min") is not None else 999))
+    merged.sort(key=lambda r: (0 if r.get("is_free") else 1, -(r.get("confidence") or 0), p if (p := safe_finite_price(r.get("price_min"))) is not None else 999))
     return merged, merge_count
 
 

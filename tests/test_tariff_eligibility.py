@@ -97,6 +97,7 @@ def _parse_reve(rows: list) -> list:
 def _osm_record(
     osm_id: int,
     *,
+    osm_type: str = "node",
     lat: float = LAT,
     lon: float = LON,
     name: str = "C.C. Mencey Bencomo",
@@ -105,10 +106,13 @@ def _osm_record(
     node_tags = {"amenity": "charging_station", "motorcar": "yes", "socket:type2": "2", "name": name}
     if tags:
         node_tags.update(tags)
-    body = json.dumps({
-        "version": 0.6,
-        "elements": [{"type": "node", "id": osm_id, "lat": lat, "lon": lon, "tags": node_tags}],
-    }).encode("utf-8")
+    elem: dict = {"type": osm_type, "id": osm_id, "tags": node_tags}
+    if osm_type == "node":
+        elem["lat"] = lat
+        elem["lon"] = lon
+    else:
+        elem["center"] = {"lat": lat, "lon": lon}
+    body = json.dumps({"version": 0.6, "elements": [elem]}).encode("utf-8")
     out: list = []
     with mock.patch.object(ing, "cached_overpass", return_value=body), \
             mock.patch.object(ing, "OVERPASS_TILE_PAUSE_SECONDS", 0):
@@ -232,43 +236,49 @@ class PureStdlibTests(unittest.TestCase):
 class Invariant1PriceParsingParityTests(unittest.TestCase):
     def test_safe_finite_price_preserves_precision_and_rejects_invalid(self) -> None:
         self.assertEqual(te.safe_finite_price(".39"), 0.39)
+        self.assertEqual(te.safe_finite_price("0,39"), 0.39)
+        self.assertEqual(te.safe_finite_price(",39"), 0.39)
         self.assertEqual(te.safe_finite_price("2.5001e-1"), 0.25001)
+        self.assertEqual(te.safe_finite_price("2,5001e-1"), 0.25001)
         self.assertEqual(te.safe_finite_price(0.25001), 0.25001)
         self.assertEqual(te.safe_finite_price(0.00001), 0.00001)
+        self.assertEqual(te.safe_finite_price("0,00001"), 0.00001)
         self.assertEqual(te.safe_finite_price(" 0 "), 0.0)
         self.assertEqual(te.safe_finite_price(0), 0.0)
         for bad in (
             True, False, None, "", "   ", float("nan"), "nan", float("inf"), "inf",
-            "-inf", -0.01, "-0.39", "−0.39", "–0.39", "—0.39", 10**400, "1e500", [], {},
+            "-inf", -0.01, "-0.39", "-0,39", "−0.39", "−0,39", "–0.39", "—0.39",
+            "1,234.56", "1,2,3", 10**400, "1e500", [], {},
         ):
             with self.subTest(bad=bad):
                 self.assertIsNone(te.safe_finite_price(bad))
 
-    def test_mapareve_dot_39_alongside_osm_free_in_both_orders_exact_and_14m(self) -> None:
-        for offset in (0.0, OFFSET_14M_LAT):
-            for reverse in (False, True):
-                with self.subTest(offset=offset, reverse=reverse):
-                    reve = _parse_reve([_reve_location(
-                        "loc-39", "C.C. Mencey Bencomo", LAT, LON,
-                        [_reve_evse("E1", [{"type": "ENERGY", "price": ".39"}])],
-                    )])[0]
-                    osm = _osm_record(101, lat=LAT + offset, lon=LON, tags={"fee": "no"})
-                    rows = [reve, osm]
-                    result = _build(rows[::-1] if reverse else rows)
-                    self.assertEqual(len(result), 1)
-                    row = result[0]
-                    self.assertEqual(row["price_min"], 0.39)
-                    self.assertEqual(row["price_claim_type"], "confirmed_paid")
-                    self.assertFalse(row["is_free"])
-                    self.assertFalse(row["is_cheap"])
-                    self.assertEqual(row["claim_conflict"]["level"], "mixed_sources")
-                    prices = sorted(c["price_min"] for c in row["claim_conflict"]["charge_prices"])
-                    self.assertEqual(prices, [0.0, 0.39])
-                    self.assertTrue(row["resolved_tariff"]["reference_eligible"])
-                    self.assertEqual(row["resolved_tariff"]["price_min"], 0.39)
+    def test_mapareve_dot_and_comma_39_alongside_osm_free_in_both_orders_exact_and_14m(self) -> None:
+        for raw_price in (".39", "0,39"):
+            for offset in (0.0, OFFSET_14M_LAT):
+                for reverse in (False, True):
+                    with self.subTest(raw_price=raw_price, offset=offset, reverse=reverse):
+                        reve = _parse_reve([_reve_location(
+                            "loc-39", "C.C. Mencey Bencomo", LAT, LON,
+                            [_reve_evse("E1", [{"type": "ENERGY", "price": raw_price}])],
+                        )])[0]
+                        osm = _osm_record(101, lat=LAT + offset, lon=LON, tags={"fee": "no"})
+                        rows = [reve, osm]
+                        result = _build(rows[::-1] if reverse else rows)
+                        self.assertEqual(len(result), 1)
+                        row = result[0]
+                        self.assertEqual(row["price_min"], 0.39)
+                        self.assertEqual(row["price_claim_type"], "confirmed_paid")
+                        self.assertFalse(row["is_free"])
+                        self.assertFalse(row["is_cheap"])
+                        self.assertEqual(row["claim_conflict"]["level"], "mixed_sources")
+                        prices = sorted(c["price_min"] for c in row["claim_conflict"]["charge_prices"])
+                        self.assertEqual(prices, [0.0, 0.39])
+                        self.assertTrue(row["resolved_tariff"]["reference_eligible"])
+                        self.assertEqual(row["resolved_tariff"]["price_min"], 0.39)
 
-    def test_mapareve_25001_sci_and_numeric_preserve_precision_and_conflict_with_osm_23(self) -> None:
-        for raw_price in ("2.5001e-1", 0.25001):
+    def test_mapareve_25001_sci_comma_and_numeric_preserve_precision_and_conflict_with_osm_23(self) -> None:
+        for raw_price in ("2.5001e-1", "2,5001e-1", 0.25001):
             for reverse in (False, True):
                 with self.subTest(raw_price=raw_price, reverse=reverse):
                     reve = _parse_reve([_reve_location(
@@ -397,6 +407,45 @@ class Invariant3FailClosedLegacyAndDatasetTests(unittest.TestCase):
         self.assertFalse(direct["reference_eligible"])
         self.assertIn("osm_conditional_fee", direct["exclusion_reasons"])
         self.assertEqual(deduped, direct)
+
+    def test_legacy_serialized_osm_cross_type_same_id_fails_closed_while_same_type_stays_eligible(self) -> None:
+        clean_node = _osm_record(444, osm_type="node", tags={"fee": "no"})
+        # Genuine same-type same-ID legacy node/444 stays eligible.
+        legacy_single = self._strip_new_fields(ing.dedupe([copy.deepcopy(clean_node)])[0])
+        self.assertTrue(te.evaluate_record_tariff(legacy_single)["reference_eligible"])
+        self.assertTrue(ing.dedupe([copy.deepcopy(legacy_single)])[0]["resolved_tariff"]["reference_eligible"])
+
+        # BASE-serialized merged clean node/444 + conditional way/444 or relation/444 must fail closed.
+        for other_type in ("way", "relation"):
+            with self.subTest(other_type=other_type):
+                cond_other = _osm_record(
+                    444,
+                    osm_type=other_type,
+                    tags={"fee": "no", "fee:conditional": "yes @ (Mo-Fr 8:00-18:00)"},
+                )
+                merged = ing.dedupe([copy.deepcopy(clean_node), copy.deepcopy(cond_other)])[0]
+                self.assertEqual(merged["raw"]["osm_type"], "node")
+                self.assertEqual(merged["raw"]["osm_id"], 444)
+                self.assertNotIn("fee:conditional", merged["raw"])
+                legacy = self._strip_new_fields(merged)
+                direct = te.evaluate_record_tariff(legacy)
+                deduped = ing.dedupe([copy.deepcopy(legacy)])[0]["resolved_tariff"]
+                self.assertFalse(direct["reference_eligible"])
+                self.assertIn("missing_structured_tariff_evidence", direct["exclusion_reasons"])
+                self.assertEqual(deduped, direct)
+
+        # Missing osm_type or ambiguous OCM URL without ?id= also fails closed.
+        missing_type = copy.deepcopy(legacy_single)
+        missing_type["raw"].pop("osm_type", None)
+        self.assertFalse(te.evaluate_record_tariff(missing_type)["reference_eligible"])
+        self.assertIn("missing_structured_tariff_evidence", te.evaluate_record_tariff(missing_type)["exclusion_reasons"])
+
+        ocm = _ocm_records([_ocm_poi(445, usage_cost="0.35 €/kWh", extra={"UsageTypeID": 1, "StatusTypeID": 50})])[0]
+        legacy_ocm = self._strip_new_fields(ocm)
+        legacy_ocm["source_url"] = "https://api.openchargemap.io/v3/poi/"
+        legacy_ocm["charge_claim"]["url"] = "https://api.openchargemap.io/v3/poi/"
+        self.assertFalse(te.evaluate_record_tariff(legacy_ocm)["reference_eligible"])
+        self.assertIn("missing_structured_tariff_evidence", te.evaluate_record_tariff(legacy_ocm)["exclusion_reasons"])
 
     def test_legacy_serialized_mapareve_without_summary_fails_closed(self) -> None:
         reve = _parse_reve([_reve_location(
@@ -646,6 +695,47 @@ class Invariant4StructuredValidationAndSiteRestrictionsTests(unittest.TestCase):
             self.assertIn("ocpi_parking_restriction", row["site_access_restrictions"])
             self.assertFalse(row["resolved_tariff"]["reference_eligible"])
 
+    def test_mapareve_private_access_with_public_or_empty_access_type_stays_restricted_monotonically(self) -> None:
+        cases = [
+            ("private_plus_public_type", {"access": "PRIVATE", "access_type": "PUBLIC"}),
+            ("private_plus_empty_type", {"access": "PRIVATE", "access_type": ""}),
+            ("public_plus_private_type", {"access": "PUBLIC", "access_type": "PRIVATE"}),
+            ("empty_plus_private_type", {"access": "", "access_type": "PRIVATE"}),
+            ("public_type_plus_access_restriction", {"access_type": "PUBLIC", "access_restriction": "CUSTOMERS"}),
+        ]
+        for label, extra in cases:
+            reve = _parse_reve([_reve_location(
+                f"priv-{label}", "C.C. Mencey Bencomo", LAT, LON,
+                [_reve_evse("E1", [{"type": "ENERGY", "price": 0.39}])],
+                **extra,
+            )])[0]
+            self.assertIn("ocpi_access_restricted", reve["site_access_restrictions"], label)
+            self.assertFalse(reve["resolved_tariff"]["reference_eligible"], label)
+            self.assertIn("ocpi_access_restricted", reve["resolved_tariff"]["exclusion_reasons"], label)
+
+            osm_pub = _osm_record(530, tags={"fee": "no"})
+            for reverse in (False, True):
+                with self.subTest(label=label, reverse=reverse):
+                    pair = [osm_pub, reve] if reverse else [reve, osm_pub]
+                    built = _build(pair)
+                    self.assertEqual(len(built), 1)
+                    row = built[0]
+                    self.assertIn("ocpi_access_restricted", row["site_access_restrictions"])
+                    self.assertFalse(row["resolved_tariff"]["reference_eligible"])
+                    self.assertIn("ocpi_access_restricted", row["resolved_tariff"]["exclusion_reasons"])
+
+                    # Survives JSON round-trip and repeated dedupe monotonically.
+                    roundtrip = json.loads(json.dumps(row))
+                    again = ing.dedupe([roundtrip])[0]
+                    self.assertIn("ocpi_access_restricted", again["site_access_restrictions"])
+                    self.assertFalse(again["resolved_tariff"]["reference_eligible"])
+                    self.assertIn("ocpi_access_restricted", again["resolved_tariff"]["exclusion_reasons"])
+
+        # Direct raw evaluation without ocpi_tariff_summary also never short-circuits PUBLIC over PRIVATE.
+        direct_restr = te.extract_site_access_restrictions({"raw": {"access": "PRIVATE", "access_type": "PUBLIC"}})
+        self.assertTrue(direct_restr)
+        self.assertIn("osm_access_restricted", direct_restr)
+
 
 class Invariant5ProvenanceCanariasAndMalformedTests(unittest.TestCase):
     def test_resolved_tariff_keys_strictly_to_winning_claim_not_discarded_connector_prices(self) -> None:
@@ -794,6 +884,59 @@ class Invariant5ProvenanceCanariasAndMalformedTests(unittest.TestCase):
         osm_by_id = {r["raw"]["osm_id"]: r for r in osm_out}
         self.assertFalse(osm_by_id[611]["resolved_tariff"]["reference_eligible"])
         self.assertTrue(osm_by_id[612]["resolved_tariff"]["reference_eligible"])
+
+    def test_malformed_duplicate_canarias_tariff_details_does_not_abort_build(self) -> None:
+        url = "https://canariasterecarga.com/es/p88888/"
+        unrelated = _osm_record(799, lat=LAT + 0.05, lon=LON + 0.05, name="Unrelated Valid Charger", tags={"fee": "no"})
+
+        def _canarias_row(tariff_details: object) -> dict:
+            rows: list = []
+            ing.add_record(
+                rows,
+                source=enrichment.SOURCE,
+                source_url=url,
+                name="C.C. Mencey Bencomo",
+                address="Calle Valois 1",
+                city="Puerto de la Cruz",
+                lat=LAT,
+                lon=LON,
+                price_min=0.38,
+                free_condition="Canarias te recarga publishes 0.38 €/kWh for this charger.",
+                connector_labels=[],
+                reliability="directory-page",
+                raw={"tariff_basis": "popup_kwh_price"},
+            )
+            row = rows[0]
+            row["tariff_details"] = tariff_details
+            return row
+
+        normal_td = {"components": [{"type": "ENERGY", "price": 0.38}], "conditions": []}
+        malformed_variants = [
+            ("components_int", {"components": 1}),
+            ("tariff_details_int", 1),
+            ("components_str", {"components": "bad"}),
+            ("components_list_int", {"components": [1]}),
+        ]
+        for label, bad_td in malformed_variants:
+            verdicts = []
+            for reverse in (False, True):
+                with self.subTest(label=label, reverse=reverse):
+                    good_row = _canarias_row(copy.deepcopy(normal_td))
+                    bad_row = _canarias_row(copy.deepcopy(bad_td))
+                    pair = [bad_row, good_row] if reverse else [good_row, bad_row]
+                    built = _build([*pair, copy.deepcopy(unrelated)])
+                    self.assertEqual(len(built), 2)
+                    by_src = {r["source"]: r for r in built}
+                    self.assertIn("OpenStreetMap public tags", by_src)
+                    self.assertTrue(by_src["OpenStreetMap public tags"]["resolved_tariff"]["reference_eligible"])
+                    canarias = by_src[enrichment.SOURCE]
+                    self.assertEqual(canarias["price_min"], 0.38)
+                    self.assertFalse(canarias["resolved_tariff"]["reference_eligible"])
+                    verdicts.append((
+                        canarias["resolved_tariff"]["reference_eligible"],
+                        tuple(canarias["resolved_tariff"]["exclusion_reasons"]),
+                    ))
+            self.assertEqual(len(set(verdicts)), 1)
 
 
 if __name__ == "__main__":
