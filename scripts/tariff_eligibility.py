@@ -68,31 +68,58 @@ def _reasons(values):
 
 def access_restrictions(fields: dict) -> set[str]:
     """Collect independent signals before adapters flatten provider-specific fields."""
+    if not isinstance(fields, dict):
+        return {"malformed_evidence"}
     reasons = set()
-    for key in ("access", "access:charging_station", "access_type", "access_restriction", "access_restrictions"):
-        if _tokens(fields.get(key)) - {"PUBLIC", "YES", "PERMISSIVE", "DESIGNATED"}:
+    conditional = fields.get("access:conditional", "")
+    if not isinstance(conditional, str):
+        reasons.add("malformed_evidence")
+    elif conditional:
+        reasons.add("restricted_access")
+    for key in ("access", "access:charging_station", "access_type", "access_restriction",
+                "access_restrictions", "parking_restrictions"):
+        value = fields.get(key)
+        if value is None:
+            continue
+        parts = value if isinstance(value, list) else [value]
+        if not all(isinstance(part, str) for part in parts):
+            reasons.add("malformed_evidence")
+            parts = [part for part in parts if isinstance(part, str)]
+        if key == "parking_restrictions":
+            if _tokens(parts) - {"EV_ONLY", "PLUGGED"}:
+                reasons.add("restricted_parking")
+        elif _tokens(parts) - {"PUBLIC", "YES", "PERMISSIVE", "DESIGNATED"}:
             reasons.add("restricted_access")
-    if _tokens(fields.get("parking_restrictions")) - {"EV_ONLY", "PLUGGED"}:
-        reasons.add("restricted_parking")
-    if any(str(fields.get(key)).strip() == "2" for key in ("propiedad", "ownership_code")):
-        reasons.add("private_ownership")
+    for key in ("propiedad", "ownership_code"):
+        value = fields.get(key)
+        if value is not None and type(value) not in (int, str):
+            reasons.add("malformed_evidence")
+        elif str(value).strip() == "2":
+            reasons.add("private_ownership")
     for field, unrestricted in (("UsageType", "1"), ("StatusType", "50")):
-        nested = mapping(fields.get(field))
+        value = fields.get(field)
+        # The Spanish adapter stores the usage title, the global one the object.
+        if value is not None and not isinstance(value, dict) and not (field == "UsageType" and isinstance(value, str)):
+            reasons.add("malformed_evidence")
+        nested = mapping(value)
         for value in (fields.get(field + "ID"), nested.get("ID")):
             if value is not None and str(value).strip() != unrestricted:
                 reasons.add("restricted_usage" if field == "UsageType" else "unavailable_status")
     for obj in (fields, mapping(fields.get("StatusType"))):
         if obj.get("IsOperational") is not None and obj["IsOperational"] is not True:
             reasons.add("not_operational")
+    evses = fields.get("evses", [])
+    if not isinstance(evses, list) or not all(isinstance(evse, dict) for evse in evses):
+        reasons.add("malformed_evidence")
     return reasons
 
 
 def site_restrictions(record):
     reasons = _reasons(record.get("site_access_restrictions", []))
-    raw = mapping(record.get("raw"))
+    raw = record.get("raw", {})
     reasons.update(access_restrictions(raw))
-    for evse in array(raw.get("evses")):
-        reasons.update(access_restrictions(mapping(evse)))
+    for evse in array(mapping(raw).get("evses")):
+        reasons.update(access_restrictions(evse))
     access = mapping(record.get("access"))
     if (access.get("level") in ("restricted", "customer") or record.get("price_claim_type") == "access_limited_free"
             or mapping(record.get("parking")).get("ownership") == "private"):
@@ -102,6 +129,9 @@ def site_restrictions(record):
     saved = record.get("charge_price_claims", [])
     if not isinstance(saved, list) or not all(isinstance(c, dict) for c in saved):
         reasons.add("malformed_evidence")
+    else:
+        for claim in saved:
+            reasons.update(access_restrictions(claim.get("raw", {})))
     # An unpriced contribution has no numeric claim to carry its exclusion.
     if record.get("price_min") is None and components(record.get("tariff_details", {})) is None:
         reasons.add("malformed_evidence")
@@ -131,8 +161,49 @@ def ocpi_summary(row):
     types = _tokens(row.get("tariff_types"))
     for evse in array(row.get("evses")):
         types.update(_tokens(mapping(evse).get("tariff_types")))
-    return {"energy_prices": [], "has_non_eur_currency": False, "has_restrictions": False,
+    # Older summaries discarded price bounds, validity windows and billing terms.
+    return {"schema_version": 2, "energy_prices": [], "has_non_eur_currency": False, "has_restrictions": False,
             "has_additional_cost": False, "tariff_types": sorted(types), "malformed": False}
+
+
+def _ocpi_amount(value):
+    # REVE billing bounds and VAT use decimal points even when a displayed quote is localized.
+    if isinstance(value, str) and "," in value:
+        return None
+    return safe_finite_price(value)
+
+
+def _ocpi_term_flags(fields):
+    flags = set()
+    for key in ("start_date_time", "end_date_time"):
+        value = fields.get(key)
+        if value is not None and not isinstance(value, str):
+            flags.add("malformed")
+        elif value:
+            flags.add("has_restrictions")
+    for key in ("min_price", "max_price"):
+        bound = fields.get(key)
+        if bound is None:
+            continue
+        if key == "max_price":
+            flags.add("has_restrictions")  # Even a zero cap modifies the energy tariff.
+        if not isinstance(bound, dict) or not bound or set(bound) - {"excl_vat", "incl_vat"}:
+            flags.add("malformed")
+            continue
+        for value in bound.values():
+            amount = _ocpi_amount(value)
+            if amount is None:
+                flags.add("malformed")
+            elif amount > 0:
+                flags.add("has_additional_cost")
+    if fields.get("vat") is not None:
+        vat = _ocpi_amount(fields["vat"])
+        if vat is None or vat > 100:
+            flags.add("malformed")
+    step = fields.get("step_size", 1)
+    if type(step) is not int or step <= 0 or safe_finite_price(step) is None:
+        flags.add("malformed")
+    return flags
 
 
 def ocpi_energy_prices(connector, summary=None):
@@ -151,6 +222,8 @@ def ocpi_energy_prices(connector, summary=None):
         if not array(elements):
             summary["malformed"] = True
         for obj in (mapping(wrapper), tariff):
+            for flag in _ocpi_term_flags(obj):
+                summary[flag] = True
             types.update(_tokens(obj.get("type")))
             types.update(_tokens(obj.get("tariff_types")))
             if obj.get("restrictions"):
@@ -164,6 +237,8 @@ def ocpi_energy_prices(connector, summary=None):
                 summary["malformed"] = True
             for component in components:
                 component = mapping(component)
+                for flag in _ocpi_term_flags(component):
+                    summary[flag] = True
                 kind = str(component.get("type") or "").upper()
                 price = safe_finite_price(component.get("price"))
                 if price is None or kind not in ("ENERGY", "FLAT", "TIME", "PARKING_TIME"):
@@ -187,6 +262,9 @@ def _summary_reasons(raw, field, price):
     if not prices or any(safe_finite_price(value) != price for value in prices):
         reasons.add("ambiguous_energy_price")
     if field == "ocpi_tariff_summary":
+        if summary.get("schema_version") != 2:
+            reasons.add("missing_ocpi_tariff_terms")
+        reasons.update(_ocpi_term_flags(summary))
         flags = ("has_non_eur_currency", "has_restrictions", "has_additional_cost", "malformed")
         types = summary.get("tariff_types")
         if not isinstance(types, list) or any(t != "AD_HOC_PAYMENT" for t in types):
@@ -286,6 +364,21 @@ def _osm_identity(raw):
     return None
 
 
+def _movem_power_allowed(value):
+    power = safe_finite_price(value)
+    return power is not None and 0 < power <= 22
+
+
+def restrict_movem_power(candidates, contributors):
+    """Keep contrary power evidence even when another inventory supplies the station hardware."""
+    for candidate in candidates:
+        if candidate["source"] != MOVEM:
+            continue
+        powers = (row["max_power_kw"] for row in contributors if isinstance(row, dict) and "max_power_kw" in row)
+        if any(not _movem_power_allowed(power) for power in powers):
+            candidate["reasons"] = sorted(set(candidate.get("reasons", [])) | {"unverified_regulation"})
+
+
 def _source_reasons(row, source, identity, price):
     raw = mapping(row.get("raw"))
     if source == "Endolla official conditional tariff":
@@ -293,9 +386,8 @@ def _source_reasons(row, source, identity, price):
     if source not in _EVIDENCE:
         return {"unsupported_tariff"}
     if source == MOVEM:
-        power = safe_finite_price(row.get("max_power_kw"))
         if (identity == url_identity(MOVEM, RED_MOVEM_TARIFF_URL) and price == .25
-                and raw.get("red_movem_tariff_match") is True and power and power <= 22
+                and raw.get("red_movem_tariff_match") is True and _movem_power_allowed(row.get("max_power_kw"))
                 and _osm_identity(raw) and (row.get("source") == MOVEM or
                     (row.get("source") == OSM and url_identity(OSM, row.get("source_url")) == _osm_identity(raw)))):
             return set()
@@ -406,6 +498,10 @@ def evaluate_record_tariff(record: dict) -> dict:
     claim = mapping(record.get("charge_claim"))
     price = safe_finite_price(record.get("price_min"))
     reasons = site_restrictions(record)
+    # A foreign primary retains its own station power. The matched quote below
+    # must independently prove that its original inventory also meets the cap.
+    if claim.get("source") == MOVEM and not _movem_power_allowed(record.get("max_power_kw")):
+        reasons.add("unverified_regulation")
     if price is None:
         reasons.add("missing_price")
     else:

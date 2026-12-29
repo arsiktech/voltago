@@ -47,6 +47,13 @@ def registry():
                    {"nap_site_id": "example"}, "official-charger-location-price-unknown")
 
 
+def movem():
+    row = osm(.25, red_movem_tariff_match=True)
+    row["max_power_kw"] = 22.0
+    row["charge_claim"].update(source="Red MOVEM official public-price regulation", url=ing.RED_MOVEM_TARIFF_URL)
+    return row
+
+
 def build(*inputs):
     def fixtures(rows):
         rows.extend(deepcopy(inputs))
@@ -175,6 +182,37 @@ class PriceSelectionTests(unittest.TestCase):
 
 
 class ReconciliationTests(unittest.TestCase):
+    def test_movem_cap_survives_either_station_identity_and_merge_stage(self):
+        for other in (registry(), ocm(None, UsageCost="")):
+            for power in (11, 22, 22.0001, 50):
+                for pair in permutations([movem(), dict(other, max_power_kw=power)]):
+                    with self.subTest(power=power, sources=[r["source"] for r in pair]):
+                        cross, count = ing.merge_cross_source_duplicates(list(pair))
+                        self.assertEqual(count, 1)
+                        for row in (ing.dedupe(list(pair))[0], cross[0], build(*pair)):
+                            if other["source"] != OCM:
+                                self.assertEqual(row["source"], other["source"])
+                            for result in (row, roundtrip(row)):
+                                quote = result["resolved_tariff"]
+                                self.assertEqual(quote, evaluate(result))
+                                self.assertEqual((quote["url"], quote["price_min"]), (ing.RED_MOVEM_TARIFF_URL, .25))
+                                self.assertEqual(quote["reference_eligible"], power <= 22)
+                                self.assertEqual("unverified_regulation" in quote["reasons"], power > 22)
+
+    def test_movem_needs_valid_station_and_saved_quote_power(self):
+        clean = build(dict(registry(), max_power_kw=11), movem())
+        self.assertTrue(is_eligible(clean))
+        self.assertEqual(clean["charge_price_claims"][0]["max_power_kw"], 22)
+        for key in ("station", "quote"):
+            for value in (None, 0, 50, *BAD_PRICES):
+                with self.subTest(key=key, value=value):
+                    row = deepcopy(clean)
+                    target = row if key == "station" else row["charge_price_claims"][0]
+                    target["max_power_kw"] = value
+                    for decision in (evaluate(row), roundtrip(row)["resolved_tariff"]):
+                        self.assertFalse(decision["reference_eligible"])
+                        self.assertIn("unverified_regulation", decision["reasons"])
+
     def test_repriced_listing_does_not_resurrect_its_earlier_price(self):
         row = ing.dedupe([osm(.39, charge=".39 €/kWh")])[0]
         row["raw"]["charge"] = ".23 €/kWh"
@@ -265,6 +303,98 @@ class ReconciliationTests(unittest.TestCase):
 
 
 class StructuredSourceTests(unittest.TestCase):
+    def test_conditional_access_outlives_the_osm_price(self):
+        for value, reason in (("no @ (22:00-08:00)", "restricted_access"), (False, "malformed_evidence"),
+                              ([], "malformed_evidence")):
+            for price in (0, None):
+                conditional = osm(price, fee="no" if price == 0 else "", **{"access:conditional": value})
+                for winner in (ocm(), reve(location())):
+                    for offset in (0, .000126):
+                        for pair in permutations([winner, dict(conditional, lat=LAT + offset)]):
+                            with self.subTest(value=value, price=price, winner=winner["source"], offset=offset):
+                                row = build(*pair)
+                                for result in (row, roundtrip(row)):
+                                    self.assertEqual(result["charge_claim"], winner["charge_claim"])
+                                    self.assertIn(reason, result["site_access_restrictions"])
+                                    self.assertFalse(result["resolved_tariff"]["reference_eligible"])
+                                    self.assertEqual(result["resolved_tariff"], evaluate(result))
+
+    def test_access_containers_fail_closed_without_rejecting_stored_ocm_titles(self):
+        for usage in (None, "Public", {"ID": 1}):
+            self.assertTrue(is_eligible(roundtrip(ocm(UsageType=usage, StatusType={"ID": 50}))))
+        self.assertTrue(is_eligible(ocm(StatusType=None)))
+        for field in ("UsageType", "StatusType", "parking_restrictions", "access_restrictions", "evses"):
+            for value in (True, 1, [1]):
+                with self.subTest(field=field, value=value):
+                    row = ocm(**{field: value})
+                    for result in (evaluate(row), roundtrip(row)["resolved_tariff"]):
+                        self.assertFalse(result["reference_eligible"])
+                        self.assertIn("malformed_evidence", result["reasons"])
+        self.assertFalse(is_eligible(ocm(StatusType="Operational")))
+
+    def test_ocpi_bounds_dates_and_component_terms(self):
+        cases = [
+            ("min_price", {"excl_vat": 2.0, "incl_vat": 2.42}, "has_additional_cost"),
+            ("min_price", {"excl_vat": 0, "incl_vat": .01}, "has_additional_cost"),
+            ("max_price", {"excl_vat": 2}, "has_additional_cost"),
+            ("max_price", {"incl_vat": 0}, "has_restrictions"),
+            ("start_date_time", "2030-01-01T00:00:00Z", "has_restrictions"),
+            ("end_date_time", "2020-01-01T00:00:00Z", "has_restrictions"),
+            ("start_date_time", False, "malformed"), ("end_date_time", [], "malformed"),
+            ("min_price", {"incl_vat": "0,0"}, "malformed"), ("vat", "1,5", "malformed"),
+            ("vat", 101, "malformed"), ("step_size", 0, "malformed"),
+            ("step_size", 1.5, "malformed"), ("step_size", "1", "malformed"),
+        ]
+        bad_bounds = [False, 1, [], {}, {"unknown": 0}, {"excl_vat": None}]
+        bad_bounds.extend({"incl_vat": value} for value in BAD_PRICES)
+        cases.extend((key, v, "malformed") for key in ("min_price", "max_price") for v in bad_bounds)
+        cases.extend((key, v, "malformed") for key in ("vat", "step_size") for v in BAD_PRICES)
+        for price in (0., .23):
+            for key, value, reason in cases:
+                with self.subTest(price=price, key=key, value=value):
+                    item = location(price)
+                    tariff = item["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]
+                    target = tariff["elements"][0]["price_components"][0] if key in ("vat", "step_size") else tariff
+                    target[key] = value
+                    parsed = reve(item)
+                    for decision in (evaluate(parsed), roundtrip(parsed)["resolved_tariff"]):
+                        self.assertEqual(decision["price_min"], price)
+                        self.assertFalse(decision["reference_eligible"])
+                        self.assertIn(reason, decision["reasons"])
+
+    def test_ocpi_zero_minimum_and_valid_component_metadata(self):
+        for price in (0., .23):
+            item = location(price)
+            tariff = item["evses"][0]["connectors"][0]["tariffs"][0]["tariff"]
+            tariff.update(min_price={"excl_vat": 0, "incl_vat": 0}, max_price=None, start_date_time="", end_date_time=None)
+            tariff["elements"][0]["price_components"][0].update(vat=21, step_size=1)
+            row = reve(item)
+            self.assertTrue(is_eligible(row))
+            self.assertTrue(roundtrip(row)["resolved_tariff"]["reference_eligible"])
+
+    def test_ocpi_minimum_on_another_evse_is_not_lost(self):
+        row = location(0)
+        clean = row["evses"][0]
+        other = deepcopy(clean)
+        other["connectors"][0]["tariffs"][0]["tariff"]["min_price"] = {"incl_vat": 2.42}
+        for pair in permutations([clean, other]):
+            result = roundtrip(reve(dict(row, evses=list(pair))))
+            self.assertEqual(result["price_min"], 0)
+            self.assertIn("has_additional_cost", result["resolved_tariff"]["reasons"])
+
+    def test_ocpi_summary_must_cover_terms_and_cannot_contradict_them(self):
+        for change in (None, {"min_price": {"excl_vat": 2}}, {"max_price": {"incl_vat": 0}},
+                       {"end_date_time": "2020-01-01T00:00:00Z"}, {"vat": True}, {"step_size": 0}):
+            with self.subTest(change=change):
+                row = roundtrip(reve(location()))
+                summary = row["raw"]["ocpi_tariff_summary"]
+                if change is None:
+                    summary.pop("schema_version", None)
+                else:
+                    summary.update(change)
+                self.assertFalse(is_eligible(row))
+                self.assertFalse(roundtrip(row)["resolved_tariff"]["reference_eligible"])
+
     def assert_restricted(self, row):
         for inputs in ([row], [osm(), row], [row, osm()]):
             merged = ing.dedupe(inputs)[0]

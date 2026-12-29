@@ -3891,7 +3891,7 @@ def _merge_inputs(records):
         if isinstance(tariffs.mapping(row.get("parking")).get("kind"), (dict, list)):
             changes["parking"] = {}
         if row.get("max_power_kw") is not None and type(row["max_power_kw"]) not in (int, float):
-            changes["max_power_kw"] = fnum(row["max_power_kw"])
+            changes["max_power_kw"] = tariffs.safe_finite_price(row["max_power_kw"])
         if changes:
             changes["site_access_restrictions"] = sorted(tariffs.site_restrictions(row) | {"malformed_evidence"})
         price = tariffs.safe_finite_price(row.get("price_min"))
@@ -4253,6 +4253,7 @@ def merge_charge_price(items: List[Dict[str, Any]], base: Dict[str, Any], *, pre
     candidates = charge_price_candidates(items)
     if not candidates:
         return
+    tariffs.restrict_movem_power(candidates, items)
     base["charge_price_claims"] = candidates
     eligible = [it for it in candidates if price_evidence_is_current_for_official_lead(base, it)]
     if not eligible:
