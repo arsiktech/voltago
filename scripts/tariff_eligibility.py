@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+import urllib.parse
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 STRUCTURED_VALIDATION_FAMILIES = frozenset({"mapareve", "osm", "ocm", "valencia_opendata"})
@@ -132,30 +133,45 @@ def _safe_int_id(value: Any) -> Tuple[Optional[int], bool]:
     return None, True
 
 
+def _url_host(url: Any) -> str:
+    text = _as_str(url)
+    if not text:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(text if "://" in text else f"//{text}")
+    except ValueError:
+        return ""
+    return (parsed.hostname or "").strip(".").casefold()
+
+
+def _host_matches(host: str, *domains: str) -> bool:
+    return bool(host) and any(host == domain or host.endswith(f".{domain}") for domain in domains)
+
+
 def claim_source_family(source: Any, url: Any = "") -> str:
-    src_norm, url_norm = _norm_text(source), _norm_text(url)
-    blob = f"{src_norm} {url_norm}".strip()
-    if not blob:
+    src_norm = _norm_text(source)
+    host = _url_host(url)
+    if not src_norm and not host:
         return "unknown"
-    if "red movem" in blob or "dip-badajoz.es" in url_norm or "movembadajoz.es" in url_norm:
+    if "red movem" in src_norm or _host_matches(host, "dip-badajoz.es", "movembadajoz.es"):
         return "red_movem"
-    if "endolla" in blob or "opendata-ajuntament.barcelona.cat" in url_norm:
+    if "endolla" in src_norm or _host_matches(host, "endolla.barcelona", "opendata-ajuntament.barcelona.cat"):
         return "endolla"
-    if "mapareve" in blob:
+    if "mapareve" in src_norm or _host_matches(host, "mapareve.es"):
         return "mapareve"
-    if "openchargemap" in blob:
+    if "openchargemap" in src_norm or _host_matches(host, "openchargemap.io", "openchargemap.org"):
         return "ocm"
-    if "openstreetmap" in blob or "overpass" in blob:
+    if "openstreetmap" in src_norm or "overpass" in src_norm or _host_matches(host, "openstreetmap.org", "overpass-api.de"):
         return "osm"
-    if "valencia opendata" in src_norm or "valencia municipal opendata" in src_norm or "geoportal.valencia.es" in url_norm:
+    if "valencia opendata" in src_norm or "valencia municipal opendata" in src_norm or _host_matches(host, "geoportal.valencia.es"):
         return "valencia_opendata"
-    if "canarias te recarga" in src_norm or "canariasterecarga.com" in url_norm:
+    if "canarias te recarga" in src_norm or _host_matches(host, "canariasterecarga.com"):
         return "canarias_te_recarga"
-    if "acciona green smart charge" in src_norm or "moralejagreen.com" in url_norm:
+    if "acciona green smart charge" in src_norm or _host_matches(host, "moralejagreen.com"):
         return "moraleja"
-    if "fenie" in src_norm or "fenieenergia.es" in url_norm:
+    if "fenie" in src_norm or _host_matches(host, "fenieenergia.es"):
         return "fenie"
-    if "lidl" in src_norm or "lidl.es" in url_norm:
+    if "lidl" in src_norm or _host_matches(host, "lidl.es"):
         return "lidl"
     return "other"
 
@@ -1028,8 +1044,17 @@ def evaluate_claim(claim: Any, *, record: Optional[Dict[str, Any]] = None) -> Tu
         else:
             reasons.add("missing_structured_tariff_evidence")
     elif family == "osm":
-        m = re.search(r"openstreetmap\.org/(?:node|way|relation)/(\d+)", url, re.I)
-        id_ok = record_raw.get("osm_id") is None or not m or m.group(1) == str(record_raw.get("osm_id"))
+        osm_url_id = None
+        if url:
+            try:
+                parsed_url = urllib.parse.urlsplit(url if "://" in url else f"//{url}")
+            except ValueError:
+                parsed_url = None
+            if parsed_url and _host_matches((parsed_url.hostname or "").strip(".").casefold(), "openstreetmap.org"):
+                m = re.fullmatch(r"/(?:node|way|relation)/(\d+)/?", parsed_url.path or "", re.I)
+                if m:
+                    osm_url_id = m.group(1)
+        id_ok = record_raw.get("osm_id") is None or osm_url_id is None or osm_url_id == str(record_raw.get("osm_id"))
         if any(k in claim_raw for k in ("fee", "charge", "fee:conditional")):
             _validate_osm_raw_for_price(claim_raw, price, reasons)
         elif id_ok:
@@ -1037,8 +1062,17 @@ def evaluate_claim(claim: Any, *, record: Optional[Dict[str, Any]] = None) -> Tu
         else:
             reasons.add("missing_structured_tariff_evidence")
     elif family == "ocm":
-        m = re.search(r"[?&]id=(\d+)", url, re.I)
-        id_ok = record_raw.get("ID") is None or not m or m.group(1) == str(record_raw.get("ID"))
+        ocm_url_id = None
+        if url:
+            try:
+                parsed_url = urllib.parse.urlsplit(url if "://" in url else f"//{url}")
+            except ValueError:
+                parsed_url = None
+            if parsed_url:
+                ids = urllib.parse.parse_qs(parsed_url.query).get("id") or []
+                if ids and ids[0].isdigit():
+                    ocm_url_id = ids[0]
+        id_ok = record_raw.get("ID") is None or ocm_url_id is None or ocm_url_id == str(record_raw.get("ID"))
         if "UsageCost" in claim_raw:
             _validate_ocm_raw_for_price(claim_raw, price, reasons)
         elif id_ok:

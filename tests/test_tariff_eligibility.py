@@ -221,6 +221,13 @@ class PureStdlibTests(unittest.TestCase):
                 imported.add(node.module.split(".")[0])
         self.assertTrue(imported.issubset(sys.stdlib_module_names), imported - sys.stdlib_module_names)
 
+    def test_claim_source_family_uses_parsed_hostname_not_substring(self) -> None:
+        self.assertEqual(te.claim_source_family("", "https://canariasterecarga.com/es/p1"), "canarias_te_recarga")
+        self.assertEqual(te.claim_source_family("", "https://evil.example/?ref=canariasterecarga.com"), "other")
+        self.assertEqual(te.claim_source_family("", "https://canariasterecarga.com.evil.example/es/p1"), "other")
+        self.assertEqual(te.claim_source_family("", "https://evil.example/moralejagreen.com"), "other")
+        self.assertEqual(te.claim_source_family("", "https://moralejagreen.com/servicios/"), "moraleja")
+
 
 class Invariant1PriceParsingParityTests(unittest.TestCase):
     def test_safe_finite_price_preserves_precision_and_rejects_invalid(self) -> None:
