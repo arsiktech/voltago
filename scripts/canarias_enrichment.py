@@ -114,6 +114,7 @@ def fetch_detail(url: str, cache: Path, engine, *, timeout: float = 12,
 
 
 def _set_price(record, price, summary, engine):
+    record.pop("resolved_tariff", None)
     record.update(price_min=price, is_free=price == 0,
                   is_cheap=price is not None and price <= .25,
                   price_claim_type=engine.price_claim_type_for(price), free_condition=summary)
@@ -366,6 +367,8 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
         if _canarias(old):
             new["insight"] = record["sources"][0]["evidence"]
         new["source_count"] = len(new["sources"])
+        if new.get("resolved_tariff"):
+            new["resolved_tariff"] = engine.resolved_tariff(new)
         candidate["records"][index] = new
         report["changed"] += 1
     candidate["generated_at"] = engine.now_iso()
