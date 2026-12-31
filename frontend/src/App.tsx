@@ -1,9 +1,9 @@
 import { Component, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { ChevronDown, LocateFixed, Moon, RefreshCw, Search, Sun, ArrowUpRight, List, Map as MapIcon } from 'lucide-react'
-import { useQuery } from '@tanstack/react-query'
-import { chargerListingQueryOptions, publicTransportErrorMessage, useChargers } from './lib/api'
-import { discoveryRows, readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { chargerListingQueryOptions, publicTransportErrorMessage, savedCatalogueQueryOptions, TransportError, useChargers } from './lib/api'
+import { filterMapRows, readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
 import { boxAround, containsCoordinate, isLiveBbox, normalizeBbox, widerBoxAround } from './lib/geo'
 import {
   DEFAULT_FILTERS,
@@ -12,7 +12,6 @@ import {
   chooseChargersData,
   inViewport,
   hasLiveStatus,
-  isMapLocationVerified,
   isRouteReady,
   mapsUrl,
   passesFilters,
@@ -25,12 +24,13 @@ import {
 import {
   browserStorage,
   changeSaved,
+  isCurrentChargersQuery,
+  persistSavedState,
   readSaved,
   readSignedIn,
   savedAbsenceText,
-  savedResults,
+  savedCards,
   savedStorageChanged,
-  writeSaved,
   writeSignedIn,
   type SavedCharger,
 } from './lib/savedChargers'
@@ -389,8 +389,22 @@ export default function App() {
     return storage ? readSaved(storage) : []
   })
   const savedIds = useMemo(() => new Set(saved.map((item) => item.id)), [saved])
+  const queryClient = useQueryClient()
   const memoryOnly = useRef(false)
   const [saveWarning, setSaveWarning] = useState(false)
+  const [staleSnapshots, setStaleSnapshots] = useState<ReadonlySet<string>>(() => new Set())
+  useEffect(() => queryClient.getQueryCache().subscribe((event) => {
+    const [kind, , snapshot] = event.query.queryKey
+    if (kind !== 'station-details' || typeof snapshot !== 'string' || !snapshot) return
+    const error = event.query.state.error
+    if (error instanceof TransportError && error.status === 409) {
+      setStaleSnapshots(current => current.has(snapshot) ? current : new Set([...current, snapshot]))
+    }
+  }), [queryClient])
+  const isSnapshotStale = useCallback(
+    (st: Pick<Station, 'detail_snapshot'>) => Boolean(st.detail_snapshot && staleSnapshots.has(st.detail_snapshot)),
+    [staleSnapshots],
+  )
   useEffect(() => {
     const sync = (event: StorageEvent) => {
       const storage = browserStorage()
@@ -545,34 +559,79 @@ export default function App() {
   const allRows: Station[] = useMemo(
     () =>
       sortNearbyBySafetyAndDistance(
-        [...(effectiveData?.stations || []), ...(effectiveData?.leads || [])],
+        [...(effectiveData?.stations || []), ...(effectiveData?.leads || [])].map(row =>
+          isSnapshotStale(row) ? { ...row, cache_stale: true } : row,
+        ),
         !overview ? (origin?.coords ?? null) : null,
       ),
-    [effectiveData, origin, overview],
+    [effectiveData, origin, overview, isSnapshotStale],
   )
+
+  // The Mainland rectangle overlaps Mallorca. Apply the same region and active
+  // search-area bounds to pins, results and Saved so outside-area chargers never
+  // paint as active/live map pins during overlapping city searches.
+  const regionBounds = overview && region ? committedBbox : null
+  // Region shortcuts and location searches own their bounds independently of the map.
+  // Intentional map exploration clears an overview region to follow the visible bounds;
+  // camera-only changes (selection/resize) must not silently alter the chosen search area.
+  const listScopeBbox = overview ? (committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox) : committedBbox
+  const inRegion = useCallback((st: Station) => {
+    if (!regionBounds) return true
+    if (region === 'Mainland' && typeof st.lat === 'number' && typeof st.lon === 'number' && inViewport(st, REGIONS[2].bbox)) return false
+    return inViewport(st, regionBounds)
+  }, [regionBounds, region])
+  const inArea = useCallback(
+    (st: Station) => inRegion(st) && inViewport(st, listScopeBbox),
+    [inRegion, listScopeBbox],
+  )
+
+  const effectiveSource = overview
+    ? (effectiveData === query.data ? query : effectiveData === inventory.data ? inventory : catalogue)
+    : (usingInstant || liveFailed)
+      ? (effectiveData === instant.data ? instant : catalogue)
+      : query
+  const effectiveStale =
+    (overview
+      ? !isCurrentChargersQuery(query) || !isCurrentChargersQuery(effectiveSource)
+      : !isCurrentChargersQuery(effectiveSource)) ||
+    effectiveData?.cache?.stale === true ||
+    effectiveData?.cache?.offline === true ||
+    effectiveData?.meta?.offline === true
+  const summaryStale =
+    !isCurrentChargersQuery(query) ||
+    usingInstant ||
+    liveFailed ||
+    effectiveStale
+  const inventoryStale = !isCurrentChargersQuery(inventory)
+  const directoryStale = !isCurrentChargersQuery(catalogue)
+  const selectedStale = summaryStale || inventoryStale
 
   // Shared chip-filtered rows. The list can still show weaker leads with honest labels;
   // the map gets a stricter verified-location subset below so a pin never implies a
   // directory/community coordinate is exact.
   const filteredRows = useMemo(
-    () => allRows.filter((st) => passesFilters(st, filters, '')),
-    [allRows, filters],
+    () => allRows.filter((st) => inRegion(st) && passesFilters(st, filters, '')),
+    [allRows, filters, inRegion],
   )
-  const mapRows = useMemo(() => discoveryRows(inventory.data?.leads || [], allRows)
-    .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && passesFilters(st, filters, '') && isMapLocationVerified(st)),
-    [inventory.data, allRows, filters, showSaved, signedIn, savedIds])
-  // Region shortcuts and location searches own their bounds independently of the map.
-  // Intentional map exploration clears an overview region to follow the visible bounds;
-  // camera-only changes (selection/resize) must not silently alter the chosen search area.
-  const listScopeBbox = overview ? (committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox) : committedBbox
-  // The mainland camera rectangle overlaps Mallorca. Keep island inventory in its
-  // own region when the shortcut owns scope; manually explored map bounds stay literal.
-  const excludeBalearics = overview && committedBbox != null && region === 'Mainland'
+  const mapRows = useMemo(
+    () =>
+      filterMapRows({
+        inventory: inventory.data?.leads || [],
+        current: allRows,
+        inventoryStale,
+        currentStale: effectiveStale,
+        isSnapshotStale,
+        inArea,
+        filters,
+        showSaved,
+        signedIn,
+        savedIds,
+      }),
+    [inventory.data, allRows, inventoryStale, effectiveStale, isSnapshotStale, inArea, filters, showSaved, signedIn, savedIds],
+  )
   const listRows = useMemo(
-    () => filteredRows.filter((st) => inViewport(st, listScopeBbox) && !(
-      excludeBalearics && typeof st.lat === 'number' && typeof st.lon === 'number' && inViewport(st, REGIONS[2].bbox)
-    )),
-    [filteredRows, listScopeBbox, excludeBalearics],
+    () => regionBounds ? filteredRows : filteredRows.filter(st => inViewport(st, listScopeBbox)),
+    [filteredRows, listScopeBbox, regionBounds],
   )
   const routeReadyRows = useMemo(() => listRows.filter(row => isRouteReady(row) &&
     (!showSaved || (signedIn && savedIds.has(row.id)))), [listRows, showSaved, signedIn, savedIds])
@@ -586,20 +645,60 @@ export default function App() {
       : listRows,
     [listRows, selectedRow],
   )
-  const savedInResults = useMemo(
-    () => showSaved && signedIn ? savedResults(filteredRows, saved, newestFirst) : [],
-    [showSaved, signedIn, filteredRows, saved, newestFirst],
-  )
-  const savedMissing = useMemo(() => {
-    if (!showSaved || !signedIn) return []
-    const ids = new Set(allRows.map(station => station.id))
-    return saved.filter(item => !ids.has(item.id))
-  }, [showSaved, signedIn, allRows, saved])
+  const { known, lookupIds } = useMemo(() => {
+    const known = new Map<string, Station>()
+    if (!showSaved || !signedIn) return { known, lookupIds: [] }
+    // The Mainland payload can include island summaries that the finder excludes.
+    // Reuse those rows without sending their IDs to the server, failing closed whenever
+    // the active query, rotated snapshot, or retained response is stale.
+    for (const row of allRows) {
+      if (savedIds.has(row.id)) known.set(row.id, summaryStale || isSnapshotStale(row) ? { ...row, cache_stale: true } : row)
+    }
+    if (selectedRow && !known.has(selectedRow.id)) {
+      known.set(selectedRow.id, selectedStale || isSnapshotStale(selectedRow) ? { ...selectedRow, cache_stale: true } : selectedRow)
+    }
+    // The fixed directory may already have the saved station even when the
+    // regional payload doesn't. Do not reuse expired prices from a cached or failed copy.
+    for (const row of catalogue.data?.leads ?? []) {
+      if (!savedIds.has(row.id) || known.has(row.id)) continue
+      if (!inArea(row)) {
+        known.set(row.id, directoryStale || isSnapshotStale(row) ? { ...row, cache_stale: true } : row)
+      }
+    }
+    return { known, lookupIds: saved.filter(item => !known.has(item.id)).map(item => item.id) }
+  }, [showSaved, signedIn, allRows, saved, savedIds, selectedRow, summaryStale, selectedStale,
+    catalogue.data, directoryStale, inArea, isSnapshotStale])
+  const savedCatalogue = useQuery(savedCatalogueQueryOptions(lookupIds))
+  const { rows: savedInResults, missing: savedMissing, outsideIds } = useMemo(() => {
+    if (!showSaved || !signedIn) return { rows: [], missing: [], outsideIds: new Set<string>() }
+    const catalogueRows = savedCatalogue.data ?? []
+    // Keep an open disclosure mounted across a snapshot refresh without using
+    // the old price or treating a failed response as current.
+    const current = savedCatalogue.isSuccess && savedCatalogue.fetchStatus === 'idle'
+    const summaries = catalogueRows.map(row =>
+      current && !isSnapshotStale(row) ? row : { ...row, cache_stale: true })
+    return savedCards(saved, panelRows, known, summaries, inArea, filters, newestFirst)
+  }, [showSaved, signedIn, saved, panelRows, known, savedCatalogue.data, savedCatalogue.isSuccess,
+    savedCatalogue.fetchStatus, inArea, isSnapshotStale, filters, newestFirst])
+  const staleSnapshotActive = useMemo(() => {
+    if (!staleSnapshots.size) return false
+    return [
+      ...allRows,
+      ...(catalogue.data?.leads ?? []),
+      ...(inventory.data?.leads ?? []),
+      ...(savedCatalogue.data ?? []),
+    ].some(isSnapshotStale)
+  }, [staleSnapshots.size, allRows, catalogue.data, inventory.data, savedCatalogue.data, isSnapshotStale])
   const visibleSavedCount = savedInResults.length + savedMissing.length
-  const savedListing = useQuery(chargerListingQueryOptions(savedMissing.map((item) => item.id)))
+  const savedListing = useQuery(chargerListingQueryOptions(savedCatalogue.isFetching ? [] : savedMissing.map(item => item.id)))
   // Clear before committing the panel/map; retaining an invalid ID would revive
   // an old selection if a filter or later response makes that station reappear.
-  if (selectedId && !selectedRow && !(showSaved ? savedInResults : listRows).some(row => row.id === selectedId)) {
+  // Outside-area Saved cards are non-selectable, so clear selection if a search moves them out of area.
+  if (
+    selectedId &&
+    (outsideIds.has(selectedId) ||
+      (!selectedRow && !(showSaved ? savedInResults : listRows).some(row => row.id === selectedId)))
+  ) {
     setSelectedId(null)
   }
   const coverage = effectiveData?.meta?.coverage
@@ -740,14 +839,32 @@ export default function App() {
       const storage = browserStorage()
       const rows = storage && !memoryOnly.current ? readSaved(storage) : saved
       const next = changeSaved(rows, record, save)
-      if (storage) memoryOnly.current = !writeSaved(storage, next)
-      setSaveWarning(!storage || memoryOnly.current || !readSignedIn(storage))
+      const persisted = persistSavedState(storage, next)
+      memoryOnly.current = Boolean(storage) && !persisted
+      setSaveWarning(!persisted)
       setSaved(next)
     }
     // Serialize competing tab writes where Web Locks are supported.
     if (navigator.locks) void navigator.locks.request('volta.savedChargers', update).catch(update)
     else update()
   }
+  const refreshChargers = () => {
+    void query.refetch()
+    if (!overview && (instant.isError || instant.isPaused || (instant.data?.leads ?? []).some(isSnapshotStale))) {
+      void instant.refetch({ cancelRefetch: false })
+    }
+    if (catalogue.isError || catalogue.isPaused || (catalogue.data?.leads ?? []).some(isSnapshotStale)) {
+      void catalogue.refetch({ cancelRefetch: false })
+    }
+    if (inventory.isError || inventory.isPaused || (inventory.data?.leads ?? []).some(isSnapshotStale)) {
+      void inventory.refetch({ cancelRefetch: false })
+    }
+    if (savedCatalogue.isEnabled) void savedCatalogue.refetch()
+  }
+  const savedRefreshFailed =
+    showSaved &&
+    ((savedCatalogue.isEnabled && (savedCatalogue.isError || savedCatalogue.isPaused)) ||
+      (!overview && outsideIds.size > 0 && (catalogue.isError || catalogue.isPaused)))
   const onSave = (station: Station) => {
     if (!signedIn) signIn()
     if (showSaved && savedIds.has(station.id)) countRef.current?.focus()
@@ -805,6 +922,8 @@ export default function App() {
         {savedInResults.length > 0 && (
           <StationList
             rows={savedInResults}
+            outsideIds={outsideIds}
+            savedView
             selectedId={selectedId}
             onSelect={onStationSelect}
             scrollRef={listRef}
@@ -821,7 +940,9 @@ export default function App() {
                 <li key={item.id} className="card p-4">
                   <p className="text-base font-semibold text-fg">{name}</p>
                   {item.city && <p className="mt-1 text-xs text-muted">{item.city}</p>}
-                  <p className="mt-1 text-xs text-muted">{savedAbsenceText(savedListing.data?.[item.id])}</p>
+                  <p className="mt-1 text-xs text-muted">
+                    {savedCatalogue.isFetching ? 'Checking the charger directory…' : savedAbsenceText(savedListing.data?.[item.id])}
+                  </p>
                   <button
                     type="button"
                     onClick={() => {
@@ -1136,13 +1257,24 @@ export default function App() {
                 Saved
               </button>
               <ViewToggle expanded={fullList} onChange={setFullList} />
-              <IconButton label={overview ? 'Refresh known charger leads' : 'Refresh live data'} onClick={() => query.refetch()}>
+              <IconButton label={overview ? 'Refresh known charger leads' : 'Refresh live data'} onClick={refreshChargers}>
                 <RefreshCw size={16} className={query.isFetching ? 'animate-spin' : ''} />
               </IconButton>
             </div>
           </div>
 
           <div ref={statusRef} className="discovery-status space-y-2">
+            {savedRefreshFailed && (
+              <div role="status" className="flex items-center justify-between gap-2 text-xs text-muted">
+                <span>Some saved charger details are unavailable.</span>
+                <button type="button" className="min-h-11 shrink-0 font-semibold text-fg underline"
+                  onClick={() => {
+                    countRef.current?.focus()
+                    if (savedCatalogue.isEnabled) void savedCatalogue.refetch()
+                    if (!overview && (catalogue.isError || catalogue.isPaused)) void catalogue.refetch({ cancelRefetch: false })
+                  }}>Retry saved chargers</button>
+              </div>
+            )}
             {showSaved && savedInResults.length > 1 && (
               <label className="flex items-center justify-between gap-2 text-xs font-medium text-fg-soft">
                 Sort saved chargers
@@ -1221,7 +1353,14 @@ export default function App() {
               <div role="status" className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-2 px-3 text-xs">
                 <span>{query.isPaused ? 'Offline.' : 'Refresh failed.'} Showing stored charger data.</span>
                 <button type="button" className="min-h-11 shrink-0 font-semibold underline" disabled={query.isFetching}
-                  onClick={() => query.refetch()}>Retry refresh</button>
+                  onClick={refreshChargers}>Retry refresh</button>
+              </div>
+            )}
+            {staleSnapshotActive && !overviewFailed && showSaved && filters.maxPrice !== null && (
+              <div role="status" className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-2 px-3 text-xs">
+                <span>The catalogue has changed. Refresh chargers for current prices.</span>
+                <button type="button" className="min-h-11 shrink-0 font-semibold underline" disabled={query.isFetching}
+                  onClick={refreshChargers}>Refresh chargers</button>
               </div>
             )}
             <CoverageBanner coverage={coverage} cache={effectiveData?.cache} />

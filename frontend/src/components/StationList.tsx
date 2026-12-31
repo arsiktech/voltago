@@ -18,6 +18,8 @@ export function StationList({
   scrollPaddingStart = 0,
   signedIn = false,
   savedIds,
+  outsideIds,
+  savedView = false,
   onSave,
 }: {
   rows: Station[]
@@ -30,6 +32,8 @@ export function StationList({
   scrollPaddingStart?: number
   signedIn?: boolean
   savedIds?: ReadonlySet<string>
+  outsideIds?: ReadonlySet<string>
+  savedView?: boolean
   onSave?: (station: Station) => void
 }) {
   const reduceMotion = useReducedMotion()
@@ -78,6 +82,8 @@ export function StationList({
                 animateIn={vi.index < 8}
                 signedIn={signedIn}
                 saved={savedIds?.has(st.id) ?? false}
+                outsideArea={outsideIds?.has(st.id)}
+                savedView={savedView}
                 onSave={onSave}
               />
             </div>

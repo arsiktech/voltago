@@ -1,4 +1,6 @@
 /** Saved chargers stay in this browser. Sign in does not create a server account. */
+import type { ChargersResponse, Filters, Station } from '../types'
+import { passesFilters } from './format'
 
 const SESSION_KEY = 'volta.savedChargers.signedIn'
 const SAVED_KEY = 'volta.savedChargers'
@@ -19,6 +21,62 @@ export function savedResults<T extends { id: string }>(rows: readonly T[], saved
   const rank = new Map(saved.map((item, index) => [item.id, index]))
   const matches = rows.filter(row => rank.has(row.id))
   return newestFirst ? matches.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!) : matches
+}
+
+export interface ChargersQueryFreshness {
+  isSuccess: boolean
+  fetchStatus: 'fetching' | 'paused' | 'idle'
+  isPlaceholderData?: boolean
+  failureCount?: number
+  data?: Pick<ChargersResponse, 'cache' | 'meta'>
+}
+
+/** True only when a query holds a completed, non-placeholder, non-stale response with no error or retry. */
+export function isCurrentChargersQuery(q: ChargersQueryFreshness): boolean {
+  return (
+    q.isSuccess &&
+    q.fetchStatus === 'idle' &&
+    !q.isPlaceholderData &&
+    (q.failureCount ?? 0) === 0 &&
+    q.data?.cache?.stale !== true &&
+    q.data?.cache?.offline !== true &&
+    q.data?.meta?.offline !== true
+  )
+}
+
+/** Supplement Saved only. Never feed an out-of-area card back to the map or closest route. */
+export function savedCards(
+  saved: SavedCharger[], panel: Station[], known: ReadonlyMap<string, Station>, catalogue: Station[],
+  inArea: (station: Station) => boolean, filters: Filters, newestFirst: boolean,
+) {
+  const rows = new Map(panel.map(st => [st.id, st]))
+  const directory = new Map(catalogue.map(st => [st.id, st]))
+  const outsideIds = new Set<string>()
+  const missing: SavedCharger[] = []
+  for (const item of saved) {
+    const station = known.get(item.id) ?? rows.get(item.id) ?? directory.get(item.id)
+    if (!station) {
+      missing.push(item)
+      continue
+    }
+    const outside = !inArea(station)
+    if (outside) outsideIds.add(station.id)
+    // Preserve the finder's decision to hide in-area rows excluded by filters,
+    // while failing closed on stale retained Saved rows under price caps or refresh errors.
+    if (!outside && (known.has(item.id) || rows.has(item.id))) {
+      const current = rows.get(item.id)
+      if (current && station.cache_stale) {
+        if (filters.maxPrice !== null) rows.delete(item.id)
+        else rows.set(item.id, { ...current, cache_stale: true })
+      }
+      continue
+    }
+    // A previous area's availability and travel estimates are not valid here.
+    const row = { ...station, lead: true, distance_km: undefined, drive_eta_min_est: undefined }
+    if (passesFilters(row, filters, '') && !(row.cache_stale && filters.maxPrice !== null)) rows.set(item.id, row)
+    else rows.delete(item.id)
+  }
+  return { rows: savedResults([...rows.values()], saved, newestFirst), missing, outsideIds }
 }
 
 export function browserStorage(): Storage | null {
@@ -82,6 +140,13 @@ export function writeSaved(storage: Storage, rows: SavedCharger[]): boolean {
   } catch {
     return false
   }
+}
+
+/** Persist saved chargers and retry browser sign-in when storage recovers from earlier quota failures. */
+export function persistSavedState(storage: Storage | null, rows: SavedCharger[]): boolean {
+  if (!storage) return false
+  if (!writeSaved(storage, rows)) return false
+  return readSignedIn(storage) || writeSignedIn(storage, true)
 }
 
 export type ChargerListing = {

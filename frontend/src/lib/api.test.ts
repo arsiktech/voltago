@@ -8,6 +8,7 @@ import {
   chargersUrl,
   getJSON,
   publicTransportErrorMessage,
+  savedCatalogueQueryOptions,
   TransportError,
   stationDetailsQueryOptions,
 } from './api'
@@ -82,6 +83,38 @@ describe('deferred station evidence identity', () => {
     expect(url.searchParams.get('id')).toBe('station/1&x=2')
     expect(client.getQueryData(stationDetailsQueryOptions('station/1&x=2', 'new').queryKey)).toBeUndefined()
     client.clear()
+  })
+})
+
+describe('saved catalogue lookup', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('sends only canonical IDs in batches of 25 and treats replies as directory data', async () => {
+    const ids = Array.from({ length: 26 }, (_, i) => `island:${i}`)
+    const fetch = vi.fn(async (url: string) => {
+      const request = new URL(url, 'https://example.org')
+      const batch = request.searchParams.get('ids')!.split(',')
+      return { ok: true, json: async () => ({
+        snapshot: 's', cache: { offline: true },
+        stations: batch.map(id => ({ id, lat: 39, lon: 2, name: 'Cove', lead: false, detail_snapshot: 's' })),
+      }) }
+    })
+    vi.stubGlobal('fetch', fetch)
+    const client = new QueryClient()
+    const result = await client.fetchQuery(savedCatalogueQueryOptions([...ids, 'x,y', ids[0]]))
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([ids.slice(0, 25), ids.slice(25)].map(batch =>
+      `/api/saved-chargers?${new URLSearchParams({ ids: batch.join(',') })}`))
+    expect(result.map(row => row.id)).toEqual(ids)
+    expect(result.every(row => row.lead && row.cache_stale)).toBe(true)
+    expect(savedCatalogueQueryOptions([]).enabled).toBe(false)
+    client.clear()
+  })
+
+  it.each([{ id: 'other' }, { detail_snapshot: 'old' }, { lat: 100 }])('rejects invalid directory identity or location %j', extra => {
+    const station = { id: 'island', name: 'Cove', lat: 39, lon: 2, detail_snapshot: 's', ...extra }
+    vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => ({ stations: [station], snapshot: 's' }) }))
+    const client = new QueryClient()
+    return expect(client.fetchQuery(savedCatalogueQueryOptions(['island']))).rejects.toMatchObject({ kind: 'invalid-response' })
   })
 })
 

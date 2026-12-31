@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import type { Station } from '../types'
-import { cardCautions, mapPinPreview, stationPrice } from '../lib/stationPresentation'
+import { cardCautions, mapPinPreview, popupPrice, stationPrice } from '../lib/stationPresentation'
 import { DEFAULT_FILTERS, hasVerifiedPrice, isRouteReady, passesFilters } from '../lib/format'
 import { StationCard } from './StationCard'
 import StationDetails from './StationDetails'
@@ -76,6 +76,27 @@ describe('compact station cards', () => {
 
   it('keeps an unknown price explicit, never substituting zero', () => {
     const markup = renderToStaticMarkup(<StationCard st={row({ price_min: null })} animateIn={false} />)
+    expect(markup).toContain('Unknown')
+    expect(markup).not.toContain('>Free<')
+  })
+
+  it('keeps the Maps and Details actions but withholds a stale saved rate and selection border outside the area', () => {
+    const st = row({ pricing: [], price_min: 0.47, cache_stale: true, verification: { price_verified: true } })
+    const markup = renderToStaticMarkup(<StationCard st={st} selected outsideArea signedIn saved onSave={() => {}} />)
+    expect(markup).toContain('Outside current search area')
+    expect(markup).toContain('Unknown')
+    expect(markup).not.toContain('€0.47')
+    expect(markup).toContain('Open Example charger in Maps')
+    expect(markup).toContain('Source details for Example charger')
+    expect(markup).toContain('Remove Example charger')
+    expect(markup).not.toContain('role="button"')
+    expect(markup).not.toContain('aria-current="true"')
+    expect(markup).not.toContain('border-color:var(--brand)')
+  })
+
+  it('withholds a stale Free label for a retained saved card after refresh failure', () => {
+    const st = row({ pricing: [], price_min: 0, is_free: true, cache_stale: true, verification: { price_verified: true } })
+    const markup = renderToStaticMarkup(<StationCard st={st} savedView signedIn saved onSave={() => {}} />)
     expect(markup).toContain('Unknown')
     expect(markup).not.toContain('>Free<')
   })
@@ -174,5 +195,16 @@ describe('map popup prices', () => {
   ])('keeps verified and missing prices explicit (%s)', (price_min, value) => {
     expect(stationPrice(row({ price_min, verification: { price_verified: true } })))
       .toEqual({ label: 'Charging price', value, notes: [] })
+  })
+
+  it('withholds stale Free and numeric tariffs in map popups when cache_stale is set', () => {
+    for (const overrides of [
+      { price_min: 0, is_free: true, pricing: [], verification: { price_verified: true }, cache_stale: true },
+      { price_min: 0.34, pricing: [], verification: { price_verified: true }, cache_stale: true },
+    ]) {
+      expect(popupPrice(row(overrides))).toEqual({ label: 'Charging price', value: 'Unknown', notes: [] })
+    }
+    expect(popupPrice(row({ price_min: 0, is_free: true, pricing: [], verification: { price_verified: true } })))
+      .toEqual({ label: 'Charging price', value: 'Free', notes: [] })
   })
 })

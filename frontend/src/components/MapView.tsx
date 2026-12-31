@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import { stationTitle, boundedLabel } from '../lib/provider'
 import { sourceName, stationSourceAction } from '../lib/stationSource'
-import { mapPinPreview, parkingText, stationPrice } from '../lib/stationPresentation'
+import { mapPinPreview, parkingText, popupPrice } from '../lib/stationPresentation'
 import { guardBasemapShieldFilters } from '../lib/basemap'
 import * as maplibregl from 'maplibre-gl'
 import mapWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
@@ -331,7 +331,7 @@ const escapeHtml = (s: string): string =>
 
 /** Click card: this charger only, anchored to the pin — not a side-list highlight. */
 function popupHTML(st: Station): string {
-  const price = stationPrice(st)
+  const price = popupPrice(st)
   const cs = st.connector_summary
   const total = cs?.total ?? st.total_evse ?? st.connector_count ?? (st.connectors?.length || null)
   let avail: string
