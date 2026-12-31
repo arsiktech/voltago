@@ -1,25 +1,21 @@
 import { Component, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { ChevronDown, LocateFixed, Moon, RefreshCw, Search, Sun, ArrowUpRight, List, Map as MapIcon } from 'lucide-react'
-import { useQuery } from '@tanstack/react-query'
-import { chargerListingQueryOptions, publicTransportErrorMessage, useChargers } from './lib/api'
-import { discoveryRows, readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { chargerListingQueryOptions, chargersQueryKey, publicTransportErrorMessage, savedChargersQueryOptions, useChargers } from './lib/api'
+import { readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
 import { boxAround, containsCoordinate, isLiveBbox, normalizeBbox, widerBoxAround } from './lib/geo'
 import {
   DEFAULT_FILTERS,
   ageText,
   displayName,
   chooseChargersData,
-  inViewport,
   hasLiveStatus,
-  isMapLocationVerified,
   isRouteReady,
   mapsUrl,
-  passesFilters,
   resultScopeLabel,
   responseHasMixedLiveAuthority,
   responseHasNoLiveAuthority,
-  sortNearbyBySafetyAndDistance,
   statusTrustSummary,
 } from './lib/format'
 import {
@@ -28,12 +24,12 @@ import {
   readSaved,
   readSignedIn,
   savedAbsenceText,
-  savedResults,
   savedStorageChanged,
   writeSaved,
   writeSignedIn,
   type SavedCharger,
 } from './lib/savedChargers'
+import { hasRotatedQuery, isModeOutageActive, isResponseStaleFallback, missingSavedLookupIds, projectFinderState, useQueryFreshness } from './lib/stationFreshness'
 import type { Bbox, Coords, FilterKey, Filters, GeocodeResult, Station, Viewport } from './types'
 import { useTheme } from './hooks/useTheme'
 import { useGeolocation } from './hooks/useGeolocation'
@@ -437,13 +433,14 @@ export default function App() {
     filters: DEFAULT_FILTERS, overview: true, compact: true,
     bbox: committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox,
   })
-  const query = useChargers({
+  const activeQuery = {
     filters: requestFilters,
     coords: overview ? null : origin?.coords,
     bbox: overview ? (committedBbox ?? viewport?.bbox) : committedBbox,
     overview,
     compact: overview,
-  })
+  }
+  const query = useChargers(activeQuery)
   // Intelligence-first render: in live mode a parallel leads-only overview query (no live
   // fetch — served from the cached intel DB, ~instant) paints source-backed leads while the
   // bounded live-source fetch runs. Swapped in place when live data arrives;
@@ -455,6 +452,12 @@ export default function App() {
     compact: true,
     enabled: !overview,
   })
+  const queryClient = useQueryClient()
+  const freshness = useQueryFreshness(queryClient)
+  const qErr = (q: { isError: boolean; isPaused: boolean; failureCount: number }) => q.isError || q.isPaused || q.failureCount > 0
+  const activeMode = overview ? 'overview' : 'live'
+  const modeOutage = isModeOutageActive(queryClient, freshness, activeMode, chargersQueryKey(activeQuery), query.dataUpdatedAt, query.isPlaceholderData)
+  const queryFailed = qErr(query) || modeOutage
   const data = query.data
   const { data: effectiveData, usingInstant, liveFailed } = useMemo(
     () =>
@@ -464,10 +467,10 @@ export default function App() {
         instant: (overview ? inventory.data : instant.data) ?? catalogue.data,
         isFetching: query.isFetching,
         isPlaceholder: query.isPlaceholderData,
-        isError: query.isError || query.isPaused || query.failureCount > 0,
+        isError: queryFailed,
         viewportBbox: overview ? (viewport?.bbox ?? null) : committedBbox,
       }),
-    [overview, data, inventory.data, instant.data, catalogue.data, query.isFetching, query.isPlaceholderData, query.isError, query.isPaused, query.failureCount, viewport, committedBbox],
+    [overview, data, inventory.data, instant.data, catalogue.data, query.isFetching, query.isPlaceholderData, queryFailed, viewport, committedBbox],
   )
   const responseNotLive = responseHasNoLiveAuthority(effectiveData)
   const responseMixedLive = responseHasMixedLiveAuthority(effectiveData)
@@ -542,25 +545,6 @@ export default function App() {
     setCommittedBbox(viewport.bbox)
   }
 
-  const allRows: Station[] = useMemo(
-    () =>
-      sortNearbyBySafetyAndDistance(
-        [...(effectiveData?.stations || []), ...(effectiveData?.leads || [])],
-        !overview ? (origin?.coords ?? null) : null,
-      ),
-    [effectiveData, origin, overview],
-  )
-
-  // Shared chip-filtered rows. The list can still show weaker leads with honest labels;
-  // the map gets a stricter verified-location subset below so a pin never implies a
-  // directory/community coordinate is exact.
-  const filteredRows = useMemo(
-    () => allRows.filter((st) => passesFilters(st, filters, '')),
-    [allRows, filters],
-  )
-  const mapRows = useMemo(() => discoveryRows(inventory.data?.leads || [], allRows)
-    .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && passesFilters(st, filters, '') && isMapLocationVerified(st)),
-    [inventory.data, allRows, filters, showSaved, signedIn, savedIds])
   // Region shortcuts and location searches own their bounds independently of the map.
   // Intentional map exploration clears an overview region to follow the visible bounds;
   // camera-only changes (selection/resize) must not silently alter the chosen search area.
@@ -568,14 +552,33 @@ export default function App() {
   // The mainland camera rectangle overlaps Mallorca. Keep island inventory in its
   // own region when the shortcut owns scope; manually explored map bounds stay literal.
   const excludeBalearics = overview && committedBbox != null && region === 'Mainland'
-  const listRows = useMemo(
-    () => filteredRows.filter((st) => inViewport(st, listScopeBbox) && !(
-      excludeBalearics && typeof st.lat === 'number' && typeof st.lon === 'number' && inViewport(st, REGIONS[2].bbox)
-    )),
-    [filteredRows, listScopeBbox, excludeBalearics],
-  )
-  const routeReadyRows = useMemo(() => listRows.filter(row => isRouteReady(row) &&
-    (!showSaved || (signedIn && savedIds.has(row.id)))), [listRows, showSaved, signedIn, savedIds])
+
+  const scope = useMemo(() => ({ bbox: listScopeBbox, excludeBalearics, balearicBbox: REGIONS[2].bbox }), [listScopeBbox, excludeBalearics])
+  const invLeads = inventory.data?.leads
+  const instLeads = instant.data?.leads
+  const savedLookupIds = useMemo(() => missingSavedLookupIds({ signedIn, saved, effectiveData, inventoryLeads: invLeads, instantLeads: instLeads, scope }), [signedIn, saved, effectiveData, invLeads, instLeads, scope])
+  const savedOpts = savedChargersQueryOptions(savedLookupIds, showSaved && signedIn)
+  const savedChargers = useQuery(savedOpts)
+  const savedLookupFailed = signedIn && savedLookupIds.length > 0 && qErr(savedChargers)
+  const savedLookupPending = showSaved && signedIn && savedLookupIds.length > 0 && savedChargers.isPending && !savedChargers.data && !savedLookupFailed
+  const savedLookupSettled = !savedLookupIds.length || (!savedChargers.isPending && !savedChargers.isFetching)
+  const settledFilters = { ...filters, maxPrice: requestMaxPrice }
+  const rotationStale = hasRotatedQuery(queryClient, freshness, [
+    chargersQueryKey({ filters: settledFilters, coords: overview ? null : origin?.coords, bbox: overview ? (committedBbox ?? viewport?.bbox) : committedBbox, overview, compact: overview }),
+    chargersQueryKey({ filters: DEFAULT_FILTERS, overview: true, compact: true, bbox: committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox }),
+    !overview && chargersQueryKey({ filters: settledFilters, bbox: committedBbox, overview: true, compact: true }),
+    showSaved && signedIn && savedLookupIds.length > 0 && savedOpts.queryKey,
+  ])
+  const globalStale = queryFailed || liveFailed || isResponseStaleFallback(effectiveData) ||
+    qErr(inventory) || (!overview && qErr(instant)) || savedLookupFailed || rotationStale
+
+  const projected = useMemo(() => projectFinderState({
+    effectiveData, inventoryLeads: invLeads, instantLeads: instLeads,
+    savedLookupStations: savedChargers.data?.stations, includeUnresolved: savedLookupSettled || savedLookupFailed,
+    filters, overview, originCoords: !overview ? (origin?.coords ?? null) : null, scope,
+    showSaved, signedIn, saved, newestFirst, globalStale, invalidatedSnapshots: freshness.invalidatedSnapshots,
+  }), [effectiveData, invLeads, instLeads, savedChargers.data?.stations, savedLookupSettled, savedLookupFailed, filters, overview, origin, scope, showSaved, signedIn, saved, newestFirst, globalStale, freshness.invalidatedSnapshots])
+  const { listRows, mapRows, routeReadyRows, saved: savedView } = projected
   const selectedRow = selectedMapRow(selectedId, mapRows)
   // Map pins are a visual enhancement, not the only way to inspect a result. A static
   // discovery point can sit outside the current list viewport; place it at the top of
@@ -586,27 +589,37 @@ export default function App() {
       : listRows,
     [listRows, selectedRow],
   )
-  const savedInResults = useMemo(
-    () => showSaved && signedIn ? savedResults(filteredRows, saved, newestFirst) : [],
-    [showSaved, signedIn, filteredRows, saved, newestFirst],
-  )
-  const savedMissing = useMemo(() => {
-    if (!showSaved || !signedIn) return []
-    const ids = new Set(allRows.map(station => station.id))
-    return saved.filter(item => !ids.has(item.id))
-  }, [showSaved, signedIn, allRows, saved])
+  const savedInResults = savedView.cards
+  const savedMissing = savedView.unresolved
   const visibleSavedCount = savedInResults.length + savedMissing.length
-  const savedListing = useQuery(chargerListingQueryOptions(savedMissing.map((item) => item.id)))
+  const savedListing = useQuery(chargerListingQueryOptions(
+    savedMissing.map((item) => item.id),
+    showSaved && signedIn && savedLookupSettled && !savedLookupFailed,
+  ))
   // Clear before committing the panel/map; retaining an invalid ID would revive
   // an old selection if a filter or later response makes that station reappear.
-  if (selectedId && !selectedRow && !(showSaved ? savedInResults : listRows).some(row => row.id === selectedId)) {
+  if (selectedId && !selectedRow && !(showSaved ? (!savedView.nonSelectableIds.has(selectedId) && savedInResults.some((r) => r.id === selectedId)) : listRows.some((row) => row.id === selectedId))) {
     setSelectedId(null)
   }
   const coverage = effectiveData?.meta?.coverage
   // Announce the same scope as the visible count, including filters and Saved.
   const visibleRows = showSaved ? savedInResults : panelRows
   const liveReady = visibleRows.filter(isRouteReady).length
-  const leadCount = visibleRows.filter(row => row.lead).length
+  const leadCount = visibleRows.filter((row) => row.lead).length
+
+  const hasSnapshotRotation = rotationStale || (projected.isStale && freshness.invalidatedSnapshots.size > 0)
+  const refreshData = () => {
+    const needSaved = signedIn && savedLookupIds.length > 0 && (showSaved || savedLookupFailed)
+    if (hasSnapshotRotation) {
+      ['chargers', 'saved-chargers'].forEach((k) => void queryClient.invalidateQueries({ queryKey: [k] }))
+      if (needSaved) void savedChargers.refetch()
+      return
+    }
+    void query.refetch()
+    if (qErr(inventory) || showSaved) void inventory.refetch()
+    if (!overview && qErr(instant)) void instant.refetch()
+    if (needSaved) void savedChargers.refetch()
+  }
 
   const toggleFilter = (k: FilterKey) => setFilters((f) => ({ ...f, [k]: !f[k] }))
   const recoverFilters = (changes: Partial<Filters>) => {
@@ -622,8 +635,8 @@ export default function App() {
     overview,
     sourceBackedOnly,
     isFetching: query.isFetching,
-    stale: effectiveData?.cache?.stale === true || (noLiveMatches && visibleRows.some(row => row.cache_stale)),
-    mixedLive: responseMixedLive && !noLiveMatches,
+    stale: effectiveData?.cache?.stale === true || (noLiveMatches && [...(effectiveData?.stations || []), ...(effectiveData?.leads || [])].some(row => row.cache_stale)),
+    mixedLive: responseMixedLive && !noLiveMatches && !projected.isStale,
     updated,
     liveReady,
     leadCount,
@@ -668,12 +681,12 @@ export default function App() {
   const regionShortcuts = inSpain ? REGIONS : [{ ...REGIONS[0], label: 'Spain' }]
   const scopeLabel = panelRows.length === 1 ? resultScopeLabel(filters).replace('chargers', 'charger') : resultScopeLabel(filters)
   const firstRouteReady = routeReadyRows[0]
-  const overviewFailed = overview && (query.isError || query.isPaused) && Boolean(effectiveData)
+  const overviewFailed = overview && queryFailed && Boolean(effectiveData)
   const areaMotionKey = overview ? 'overview' : committedBbox ? bboxKey(committedBbox) : 'nearby'
   const flowHintAction = overview && (geo.status === 'denied' || geo.status === 'unavailable')
     ? requestLocation
     : liveFailed
-      ? () => query.refetch()
+      ? refreshData
       : undefined
   const flowHint: Omit<FlowHintProps, 'onAction'> | null = overview && geo.status === 'locating'
     ? {
@@ -796,7 +809,7 @@ export default function App() {
   } else if (showSaved) {
     body = (
       <>
-        {!savedInResults.length && saved.length > savedMissing.length && (
+        {!savedInResults.length && savedView.hasFilteredOut && (
           <div className="card p-4 text-sm">
             No saved chargers match these filters.
             <button type="button" className="ml-2 min-h-11 underline" onClick={() => recoverFilters(DEFAULT_FILTERS)}>Clear filters</button>
@@ -807,11 +820,16 @@ export default function App() {
             rows={savedInResults}
             selectedId={selectedId}
             onSelect={onStationSelect}
+            outsideAreaIds={savedView.outsideAreaIds}
+            nonSelectableIds={savedView.nonSelectableIds}
             scrollRef={listRef}
             scrollMargin={listOffsets.margin}
             scrollPaddingStart={listOffsets.heading}
             {...saveProps}
           />
+        )}
+        {savedLookupPending && (
+          <p role="status" className="card mt-3 p-4 text-xs text-muted">Loading saved chargers…</p>
         )}
         {savedMissing.length > 0 && (
           <ul className="space-y-3">
@@ -821,7 +839,11 @@ export default function App() {
                 <li key={item.id} className="card p-4">
                   <p className="text-base font-semibold text-fg">{name}</p>
                   {item.city && <p className="mt-1 text-xs text-muted">{item.city}</p>}
-                  <p className="mt-1 text-xs text-muted">{savedAbsenceText(savedListing.data?.[item.id])}</p>
+                  <p className="mt-1 text-xs text-muted">
+                    {savedLookupFailed
+                      ? 'Details temporarily unavailable. Try refreshing.'
+                      : savedAbsenceText(savedListing.data?.[item.id])}
+                  </p>
                   <button
                     type="button"
                     onClick={() => {
@@ -842,7 +864,7 @@ export default function App() {
     )
   } else if (query.isLoading && !effectiveData) {
     body = <LoadingCards />
-  } else if ((query.isError || query.isPaused) && !effectiveData) {
+  } else if (queryFailed && !effectiveData) {
     body = (
       <motion.div
         className="card p-5 text-center"
@@ -857,7 +879,7 @@ export default function App() {
         <motion.button
           onClick={() => {
             countRef.current?.focus()
-            void query.refetch()
+            refreshData()
           }}
           whileTap={reduceMotion ? undefined : { scale: 0.96 }}
           transition={pressSpring}
@@ -955,7 +977,7 @@ export default function App() {
   }
   const bodyKey = showSaved
     ? (!signedIn ? 'sign-in' : saved.length ? 'saved' : 'saved-empty')
-    : query.isLoading && !effectiveData ? 'loading' : (query.isError || query.isPaused) && !effectiveData ? 'error' : !panelRows.length ? 'empty' : 'list'
+    : query.isLoading && !effectiveData ? 'loading' : queryFailed && !effectiveData ? 'error' : !panelRows.length ? 'empty' : 'list'
 
   return (
     <div className="discovery-app relative h-[100dvh] w-full overflow-hidden" data-view={fullList ? 'list' : 'split'}>
@@ -1136,8 +1158,8 @@ export default function App() {
                 Saved
               </button>
               <ViewToggle expanded={fullList} onChange={setFullList} />
-              <IconButton label={overview ? 'Refresh known charger leads' : 'Refresh live data'} onClick={() => query.refetch()}>
-                <RefreshCw size={16} className={query.isFetching ? 'animate-spin' : ''} />
+              <IconButton label={overview ? 'Refresh known charger leads' : 'Refresh live data'} onClick={refreshData}>
+                <RefreshCw size={16} className={query.isFetching || savedChargers.isFetching ? 'animate-spin' : ''} />
               </IconButton>
             </div>
           </div>
@@ -1217,11 +1239,13 @@ export default function App() {
                 </motion.div>
               )}
             </AnimatePresence>
-            {overviewFailed && (
+            {(overviewFailed || (showSaved && savedLookupFailed) || (hasSnapshotRotation && !liveFailed)) && (
               <div role="status" className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-2 px-3 text-xs">
-                <span>{query.isPaused ? 'Offline.' : 'Refresh failed.'} Showing stored charger data.</span>
-                <button type="button" className="min-h-11 shrink-0 font-semibold underline" disabled={query.isFetching}
-                  onClick={() => query.refetch()}>Retry refresh</button>
+                <span>{overviewFailed ? `${query.isPaused ? 'Offline.' : 'Refresh failed.'} Showing stored charger data.`
+                  : showSaved && savedLookupFailed ? `${savedChargers.isPaused ? 'Offline.' : 'Refresh failed.'} Saved prices could not be confirmed.`
+                  : 'Catalogue updated. Refresh for current prices.'}</span>
+                <button type="button" className="min-h-11 shrink-0 font-semibold underline" disabled={query.isFetching || savedChargers.isFetching}
+                  onClick={refreshData}>{overviewFailed || (showSaved && savedLookupFailed) ? 'Retry refresh' : 'Refresh now'}</button>
               </div>
             )}
             <CoverageBanner coverage={coverage} cache={effectiveData?.cache} />

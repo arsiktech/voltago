@@ -6,7 +6,15 @@
 // resolver, theme replacement and attribution sanitizer are real. No provider is called.
 // Usage: node scripts/qa_maplibre_runtime.js [baseUrl]
 const { chromium } = require("playwright");
-const { unexpectedBrowserErrors, isChromiumReadPixelsDiagnostic, setFilter } = require("./qa_browser_harness");
+const {
+  filterUnexpectedBrowserEntries,
+  isChromiumReadPixelsDiagnostic,
+  isExpectedInjectedHttpError,
+  seedSaved,
+  setFilter,
+  setMaxPrice,
+  windowedTariff,
+} = require("./qa_browser_harness");
 
 const baseUrl = (process.argv[2] || process.env.VOLTA_QA_BASE_URL || "http://127.0.0.1:8773").replace(/\/$/, "");
 const origin = new URL(baseUrl).origin;
@@ -15,6 +23,7 @@ const chromePath = process.env.VOLTA_QA_CHROME
 const TIMEOUT = 20000;
 const checks = [];
 const logs = [];
+const logEntries = [];
 const workers = [];
 const externalRequests = [];
 
@@ -116,10 +125,33 @@ async function fixtureRoutes(page, ready = Promise.resolve(), respondStyle, regi
 }
 
 function record(page, scenario) {
-  page.on("console", (message) => logs.push(`${message.type()}: [${scenario}] ${message.text()}`));
-  page.on("pageerror", (error) => logs.push(`pageerror: [${scenario}] ${error.stack || error.message}`));
+  page.on("console", (message) => {
+    const url = message.location()?.url || "";
+    logEntries.push({ type: message.type(), scenario, text: message.text(), url });
+    logs.push(`${message.type()}: [${scenario}] ${message.text()}`);
+  });
+  page.on("pageerror", (error) => {
+    logEntries.push({ type: "pageerror", scenario, text: error.stack || error.message, url: "" });
+    logs.push(`pageerror: [${scenario}] ${error.stack || error.message}`);
+  });
   page.on("worker", (worker) => workers.push(worker.url()));
 }
+
+async function assertMapPinsState(page, d, p, ids) {
+  const end = Date.now() + TIMEOUT; let last = null;
+  while (Date.now() < end) {
+    last = await page.evaluate(async () => {
+      const m = window.__qaMap, s = m?.getSource("stations");
+      if (!m?.isStyleLoaded() || !m.getLayer("station-dot") || !m.getLayer("station-price") || typeof s?.getData !== "function") return null;
+      const fs = (await s.getData())?.features || [];
+      return { ids: fs.map((f) => f.properties?.id).sort(), n: fs.length, pn: fs.filter((f) => Boolean(f.properties?.icon)).length, rd: m.queryRenderedFeatures({ layers: ["station-dot"] }).length, rp: m.queryRenderedFeatures({ layers: ["station-price"] }).length };
+    });
+    if (last && last.n === d && last.rd === d && last.pn === p && last.rp === p && JSON.stringify(last.ids) === JSON.stringify([...ids].sort())) return last;
+    await page.waitForTimeout(75);
+  }
+  throw new Error(`Pins ${JSON.stringify({ d, p, ids })} != ${JSON.stringify(last)}`);
+}
+const searchPlace = async (p, q) => { const i = p.getByRole("combobox", { name: "Enter home address or city" }); await i.fill(q); await p.getByRole("option").first().waitFor(); await i.press("Enter"); };
 
 async function waitForClusters(page, theme) {
   await page.waitForFunction((expectedTheme) => {
@@ -505,6 +537,118 @@ async function regionalOverviewCoverage(browser) {
   await context.close();
 }
 
+async function unifiedFreshnessAndSavedOnMap(browser, mapChunk, allowed) {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce", serviceWorkers: "block" });
+  const page = await ctx.newPage(); record(page, "freshness-503");
+  let snap = "1".repeat(64), fail = false, mode = "fresh", chargerReqs = 0, release;
+  const ready = new Promise((r) => { release = r; });
+  const baseLive = { ...leads[0], lead: false, reliability: "live", available: 2, total_evse: 2, connector_summary: { available: 2, total: 2, max_power_kw: 22 }, verification: { location_verified: true, price_verified: true, live_verified: true, level: "live" }, decision: { level: "go", label: "Go now" } };
+  const live = { ...baseLive, id: "m-live", name: "Madrid Live", lat: 40.415, lon: -3.71, ...windowedTariff(0, "Free · 08:00–22:00") };
+  const paid = { ...leads[1], id: "m-paid", name: "Madrid Paid", lat: 40.422, lon: -3.696, ...windowedTariff(0.34, "€0.34/kWh · 08:00–22:00") };
+  const outS = { ...leads[3], id: "c-saved", name: "Canary Saved", city: "Las Palmas", lat: 28.12, lon: -15.43, ...windowedTariff(0, "Free · 08:00–20:00") };
+  const outer = { ...baseLive, id: "m-out", name: "Outer", lat: 40.49, lon: -3.7, price_min: 0.25, current_price_min: 0.25, is_free: false };
+  const inner = { ...outer, id: "m-in", name: "Inner", lat: 40.417, lon: -3.704, price_min: 0.55, current_price_min: 0.55 };
+
+  await seedSaved(page, [outS, live].map(({ id, name, city }) => ({ id, name, city })), "light");
+  const bx = (s, w, n, e) => ({ latitude_sw: s, longitude_sw: w, latitude_ne: n, longitude_ne: e });
+  await page.route("**/*", async (route) => {
+    const u = new URL(route.request().url()), ok = (json) => route.fulfill({ json }), err = () => route.fulfill({ status: 503, json: { error: "unavailable" } });
+    if (u.hostname === "tiles.openfreemap.org") return ok(style);
+    if (u.origin !== origin) { externalRequests.push(u.href); return route.abort(); }
+    if (u.pathname === "/api/geocode") {
+      const c = (u.searchParams.get("q") || "").toLowerCase().includes("centro");
+      return ok({ results: [{ name: c ? "Centro" : "Madrid", label: "Madrid, Spain", lat: 40.4185, lon: -3.703, bbox: c ? bx(40.4, -3.74, 40.44, -3.68) : mode === "narrow" ? bx(40.35, -3.8, 40.55, -3.6) : bx(40.41, -3.716, 40.427, -3.69) }] });
+    }
+    if (u.pathname === "/api/chargers") {
+      await ready; chargerReqs += 1; if (fail) return err();
+      const ov = u.searchParams.get("overview") === "true", asOv = (r) => ({ ...r, lead: true, reliability: "official_directory" }), nar = mode === "narrow";
+      const stations = ov ? [] : nar ? [outer, inner] : [{ ...live, detail_snapshot: snap }];
+      const ls = nar ? (ov ? [asOv(outer), asOv(inner)] : []) : (ov ? [asOv(live), paid] : [paid]).map((r) => ({ ...r, detail_snapshot: snap }));
+      return ok({ stations, leads: ls, cache: { stale: false }, meta: { coverage: { mode: ov ? "overview" : "standard", live_route_ready: ov ? 0 : nar ? 2 : 1 } } });
+    }
+    return u.pathname === "/api/saved-chargers" ? (fail ? err() : ok({ stations: [{ ...outS, detail_snapshot: snap }], leads: [], snapshot: snap })) : route.continue();
+  });
+
+  await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded", timeout: TIMEOUT });
+  await captureMap(page, mapChunk); release();
+  const card = (id) => page.locator(`[data-station="${id}"]`), pins = (d, p, ids) => assertMapPinsState(page, d, p, ids);
+  const btn = (n, r = page) => r.getByRole("button", { name: n, exact: true }), closest = page.getByRole("link", { name: "Open closest in Maps", exact: true });
+  const savedBtn = btn("Saved", page.locator(".results-heading")), refreshBtn = btn("Refresh live data"), freeChip = btn("Free", page.getByRole("group", { name: "Filters", exact: true }));
+  await card("m-live").waitFor();
+
+  await searchPlace(page, "Madrid"); await page.getByText("1 Go now option nearby", { exact: true }).waitFor(); await pins(2, 2, ["m-live", "m-paid"]);
+  // Warm cached Free and €0.40 filter query keys inside React Query's 30s staleTime, then return uncapped.
+  await Promise.all([page.waitForResponse((r) => r.url().includes("/api/chargers") && r.url().includes("max_price=0.00") && !r.url().includes("overview=true")), freeChip.click()]);
+  await pins(1, 1, ["m-live"]);
+  await Promise.all([page.waitForResponse((r) => r.url().includes("/api/chargers") && r.url().includes("max_price=0.40") && !r.url().includes("overview=true")), setMaxPrice(page, 0.4)]);
+  await pins(2, 2, ["m-live", "m-paid"]);
+  await setMaxPrice(page, null); await page.waitForTimeout(350); await pins(2, 2, ["m-live", "m-paid"]);
+
+  await savedBtn.click(); await card("c-saved").waitFor(); assert((await card("c-saved").innerText()).includes("Outside current search area")); await pins(1, 1, ["m-live"]);
+  await savedBtn.click(); await pins(2, 2, ["m-live", "m-paid"]);
+  const pt = await page.evaluate(() => { const m = window.__qaMap, f = m.queryRenderedFeatures({ layers: ["station-dot"] }).find((x) => x.properties.id === "m-live"), p = m.project(f.geometry.coordinates), r = m.getCanvas().getBoundingClientRect(); return { x: r.left + p.x, y: r.top + p.y }; });
+  await page.mouse.click(pt.x, pt.y); await page.locator(".volta-popup").waitFor();
+  assert((await page.locator(".volta-popup").innerText()).includes("Current price window: Free · 08:00–22:00"));
+
+  fail = true; await refreshBtn.click(); await pins(2, 0, ["m-live", "m-paid"]);
+  await page.waitForFunction(() => { const t = document.querySelector(".volta-popup")?.textContent || ""; return t.includes("Charging price") && t.includes("Unknown") && t.includes("Price window unconfirmed: Free · 08:00–22:00"); });
+  await page.getByText("Live data unavailable", { exact: true }).waitFor();
+  assert(await closest.count() === 0);
+
+  // Revisit cached Free and €0.40 queries within 30s staleTime during continuing 503 (zero new requests).
+  const reqsBeforeCacheRevisit = chargerReqs;
+  await freeChip.click(); await page.waitForTimeout(450);
+  assert(chargerReqs === reqsBeforeCacheRevisit, "Cached Free revisit unexpectedly fired a network request");
+  await pins(0, 0, []); await page.locator(".volta-popup").waitFor({ state: "detached" });
+  await page.getByText("Live data unavailable", { exact: true }).waitFor();
+  assert(await closest.count() === 0 && await page.locator("[data-station]").count() === 0 && await page.locator(".pill-go").count() === 0);
+  assert(!/\b1 live\b/i.test(await page.locator(".discovery-status").innerText()));
+  await savedBtn.click(); await page.getByText("No saved chargers match these filters.", { exact: false }).waitFor();
+  assert(!/\b1 live\b/i.test(await page.locator(".discovery-status").innerText()));
+  await savedBtn.click();
+  await setMaxPrice(page, 0.4); await page.waitForTimeout(450);
+  assert(chargerReqs === reqsBeforeCacheRevisit, "Cached €0.40 revisit unexpectedly fired a network request");
+  await pins(0, 0, []); await page.getByText("Live data unavailable", { exact: true }).waitFor();
+  assert(await closest.count() === 0 && await page.locator("[data-station]").count() === 0);
+  await setMaxPrice(page, null); await page.waitForTimeout(350);
+  await savedBtn.click();
+  for (const id of ["c-saved", "m-live"]) { await card(id).waitFor(); const t = await card(id).innerText(); assert(t.includes("Unknown") && !/\bFree\b/.test(t) && !t.includes("Go now")); }
+  assert(!/\b1 live\b/i.test(await page.locator(".discovery-status").innerText()));
+  await savedBtn.click(); await freeChip.click(); await pins(0, 0, []);
+
+  // Genuine HTTP 200 recovery via Try live again on Free restores all views cleanly.
+  fail = false; snap = "2".repeat(64); await btn("Try live again").click();
+  await pins(1, 1, ["m-live"]); await closest.waitFor(); await card("m-live").waitFor();
+  assert((await card("m-live").innerText()).includes("Go now"));
+  await freeChip.click(); await pins(2, 2, ["m-live", "m-paid"]); await closest.waitFor();
+  await savedBtn.click(); await page.waitForFunction(() => (document.querySelector('[data-station="c-saved"]')?.textContent || "").includes("Free"));
+  await savedBtn.click();
+  checks.push({ name: "live 503 fails closed across cached filters, map/popup/Saved/route and recovers on 200", ok: true });
+
+  mode = "narrow";
+  await searchPlace(page, "Madrid wide"); await page.getByText("2 Go now options nearby", { exact: true }).waitFor(); await pins(2, 2, ["m-out", "m-in"]);
+  await searchPlace(page, "Centro"); await pins(1, 1, ["m-in"]);
+  await searchPlace(page, "Madrid wide"); await setFilter(page, "Open now", true); await setMaxPrice(page, 0.4); await pins(1, 1, ["m-out"]); await closest.waitFor();
+  await searchPlace(page, "Centro"); await pins(0, 0, []); assert(await closest.count() === 0 && await page.getByText(/Go now option/).count() === 0);
+  checks.push({ name: "narrowed bbox drops outside pins & route with/without Open now", ok: true });
+
+  // Isolated probe page (never recorded into shared logEntries, never mutating prior errors).
+  const probePage = await ctx.newPage(), probeEntries = [];
+  probePage.on("console", (m) => probeEntries.push({ type: m.type(), scenario: "freshness-503", text: m.text(), url: m.location()?.url || "" }));
+  await probePage.route(`${origin}/`, (r) => r.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title>probe</title>" }));
+  await probePage.route("**/api/vehicles", (r) => r.fulfill({ status: 503, json: { error: "outage" } }));
+  await probePage.goto(`${origin}/`, { waitUntil: "domcontentloaded", timeout: TIMEOUT });
+  await probePage.evaluate(() => fetch("/api/vehicles").catch(() => undefined)); await probePage.waitForTimeout(150);
+  await probePage.close();
+  const vErrs = probeEntries.filter((e) => e.url.includes("/api/vehicles"));
+  const priorVehicle503 = { type: "error", scenario: "supported", text: "Failed to load resource: the server responded with a status of 503 (Service Unavailable)", url: `${origin}/api/vehicles?prior=test` };
+  assert(vErrs.length > 0 && vErrs.every((e) => !isExpectedInjectedHttpError(e, allowed))
+    && filterUnexpectedBrowserEntries(vErrs, { allowedHttpErrors: allowed, includeWarnings: true, allowServiceWorkerRegistrationBlocked: true }).length === vErrs.length
+    && filterUnexpectedBrowserEntries([...logEntries, priorVehicle503], { allowedHttpErrors: allowed, includeWarnings: true, allowServiceWorkerRegistrationBlocked: true, ignoreChromiumReadPixels: true }).length >= 1);
+  checks.push({ name: "unrelated /api/vehicles 503 stays fatal without mutating prior logs", ok: true });
+  await ctx.close();
+}
+
 async function main() {
   const browser = await chromium.launch({ headless: true, ...(chromePath ? { executablePath: chromePath } : {}) });
   let mapVersion;
@@ -522,10 +666,12 @@ async function main() {
     await pendingThemeRecovery(browser, `/${mapChunk}`);
     await unsupportedMap(browser);
     await regionalOverviewCoverage(browser);
+    const allowedHttpErrors = [{ scenario: "freshness-503", status: 503, pathname: "/api/chargers" }, { scenario: "freshness-503", status: 503, pathname: "/api/saved-chargers" }];
+    await unifiedFreshnessAndSavedOnMap(browser, `/${mapChunk}`, allowedHttpErrors);
     // Chromium reports synchronous GPU readback as this exact native performance
     // diagnostic on some CI renderers. Keep it in the receipt; app/style warnings,
     // other GPU diagnostics and every rendering assertion remain fatal.
-    const unexpected = unexpectedBrowserErrors(logs.filter((line) => !isChromiumReadPixelsDiagnostic(line)), { includeWarnings: true, allowServiceWorkerRegistrationBlocked: true });
+    const unexpected = filterUnexpectedBrowserEntries(logEntries, { allowedHttpErrors, includeWarnings: true, allowServiceWorkerRegistrationBlocked: true, ignoreChromiumReadPixels: true });
     assert(unexpected.length === 0, `Unexpected browser errors: ${unexpected.join(" | ")}`);
     assert(externalRequests.length === 0, `Fixture attempted external requests: ${externalRequests.join(" | ")}`);
   } catch (error) {

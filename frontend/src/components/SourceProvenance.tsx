@@ -98,10 +98,10 @@ export function SourceProvenance({ st }: { st: Station }) {
         </section>
       )}
 
-      {st.tariff_details && (st.tariff_details.text || conditions.length > 0) && (
+      {st.tariff_details && ((!st.price_stale && st.tariff_details.text) || conditions.length > 0 || publicWebUrl(st.tariff_details.source_url)) && (
         <section className="space-y-1.5 text-sm text-fg-soft" aria-label="Charging tariff">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Charging tariff</h3>
-          {st.tariff_details.text && <p className="whitespace-pre-line">{st.tariff_details.text}</p>}
+          {!st.price_stale && st.tariff_details.text && <p className="whitespace-pre-line">{st.tariff_details.text}</p>}
           {conditions.length > 0 && <ul className="list-disc space-y-1 pl-4">
             {conditions.map((condition) => <li key={condition}>{condition}</li>)}
           </ul>}

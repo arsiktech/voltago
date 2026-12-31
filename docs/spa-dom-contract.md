@@ -169,10 +169,10 @@ using synthetic responses. Set `VOLTA_LIVE_QA_OUT` to retain screenshots.
 
 - `Sign in to save <station>` stores a browser-local choice. Storage failure
   displays a warning. A filtered total shows how many of the saves remain.
-- Multiple saved results offer `Sort saved chargers`. Recently saved is the
-  default. Finder order follows the filtered list, with nearer results first
-  within each nearby evidence tier.
-  This changes presentation only. The stored order and listing query stay independent.
+- Saved reuses known in-area summaries without `/api/saved-chargers`; missing IDs fetch in batches <= 25 without coords.
+- Outside-area saved cards stay usable (price, Maps, Details, `Remove`, `[data-outside-search-area]` `"Outside current search area"`) and never grant live status, alter ranking, add outside pins, hold selection, or become closest route.
+- `Sort saved chargers` defaults to `Recently saved`; `Finder order` puts in-area first, then outside-area (presentation only).
+- `503`/offline failures and `409` rotations (`['station-details', id, snapshot]`) share one upstream projection: finder, Saved, MapLibre pins/popups, closest route, and reopened Details fail closed (`Unknown` price/cost, `Price window unconfirmed:`, no price pins, zero capped/live matches) until HTTP `200`.
 
 ## Station list (virtualized)
 - Scroll container: `[data-result-scroller]` inside the panel (the dialog scrolls separately). Items are absolutely

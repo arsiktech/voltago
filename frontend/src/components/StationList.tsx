@@ -13,6 +13,8 @@ export function StationList({
   rows,
   selectedId,
   onSelect,
+  outsideAreaIds,
+  nonSelectableIds,
   scrollRef,
   scrollMargin = 0,
   scrollPaddingStart = 0,
@@ -23,6 +25,8 @@ export function StationList({
   rows: Station[]
   selectedId: string | null
   onSelect: (id: string) => void
+  outsideAreaIds?: ReadonlySet<string>
+  nonSelectableIds?: ReadonlySet<string>
   scrollRef: RefObject<HTMLDivElement | null>
   /** Distance from the top of the scroller to this list (the results header scrolls with it). */
   scrollMargin?: number
@@ -58,6 +62,8 @@ export function StationList({
       {items.map((vi) => {
         const st = rows[vi.index]
         if (!st) return null
+        const outsideArea = outsideAreaIds?.has(st.id) ?? false
+        const nonSelectable = outsideArea || (nonSelectableIds?.has(st.id) ?? false)
         return (
           <div
             key={vi.key}
@@ -73,8 +79,9 @@ export function StationList({
               <StationCard
                 st={st}
                 index={vi.index}
-                selected={st.id === selectedId}
-                onSelect={onSelect}
+                selected={!nonSelectable && st.id === selectedId}
+                onSelect={nonSelectable ? undefined : onSelect}
+                outsideSearchArea={outsideArea}
                 animateIn={vi.index < 8}
                 signedIn={signedIn}
                 saved={savedIds?.has(st.id) ?? false}

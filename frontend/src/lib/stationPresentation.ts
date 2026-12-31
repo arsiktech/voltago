@@ -1,5 +1,5 @@
 import type { Connector, Station } from '../types'
-import { availability, finderPrice, hasVerifiedPrice, isParkingRisk, powerText, priceText, priceUnit, privateAccess, sanePowerKw, tariffNotes, tariffWindow } from './format'
+import { availability, finderPrice, hasVerifiedPrice, isParkingRisk, powerText, priceText, priceUnit, privateAccess, sanePowerKw, tariffNotes, tariffWindow, tariffWindowText } from './format'
 
 export interface CardCaution {
   label: string
@@ -22,7 +22,7 @@ export function cardCautions(st: Station): CardCaution[] {
   if (st.claim_conflict?.summary) cautions.push({ label: 'Sources disagree', detail: st.claim_conflict.summary, tone: 'danger' })
   if (isParkingRisk(st)) cautions.push({ label: st.parking?.paid ? 'Paid parking' : 'Limited parking', detail: st.parking?.note || st.parking?.label || 'Check parking terms.', tone: 'warn' })
   const window = tariffWindow(st)
-  if (window) cautions.push({ label: 'Time-limited price', detail: window.label, tone: 'warn' })
+  if (window) cautions.push({ label: 'Time-limited price', detail: tariffWindowText(st) ?? window.label, tone: 'warn' })
   return cautions
 }
 
@@ -72,6 +72,9 @@ function publishedTariffText(st: Station): string | null {
 
 /** A popup can explain a published tariff without granting it verified map-pin authority. */
 export function stationPrice(st: Station): { label: string; value: string; notes: string[] } {
+  if (st.price_stale) {
+    return { label: 'Charging price', value: 'Unknown', notes: tariffNotes(st) }
+  }
   const price = priceText(st)
   const value = price === '—'
     ? (tariffWindow(st)?.currentlyCheap === false ? null : publishedTariffText(st)) || 'Unknown'

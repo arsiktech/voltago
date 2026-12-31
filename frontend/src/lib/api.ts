@@ -170,19 +170,50 @@ export function stationDetailsQueryOptions(id: string, snapshot: string) {
 }
 
 const CHARGER_LISTING_BATCH = 25
+const batchIds = (unique: string[]) => Array.from({ length: Math.ceil(unique.length / CHARGER_LISTING_BATCH) }, (_, i) => unique.slice(i * CHARGER_LISTING_BATCH, (i + 1) * CHARGER_LISTING_BATCH))
+
+export interface SavedChargersResult { stations: Station[]; snapshot: string | null }
+
+/** Compact catalogue summaries for saved chargers outside the current search area (batches <= 25, no coordinates). */
+export function savedChargersQueryOptions(ids: string[], enabled = true) {
+  const unique = [...new Set(ids.filter(Boolean))].sort()
+  return queryOptions({
+    queryKey: ['saved-chargers', unique] as const,
+    queryFn: async ({ signal }): Promise<SavedChargersResult> => {
+      const pages = await Promise.all(batchIds(unique).map(async (batch) => {
+        const page = await getJSON<{ stations?: Station[]; leads?: Station[]; snapshot?: string }>(`/api/saved-chargers?${new URLSearchParams({ ids: batch.join(',') })}`, 15000, signal)
+        const rows = Array.isArray(page?.stations) ? [...page.stations, ...(Array.isArray(page.leads) ? page.leads : [])] : null
+        if (!rows || rows.some((row) => !row?.id)) throw new TransportError('invalid-response')
+        const snapshot = typeof page.snapshot === 'string' && page.snapshot ? page.snapshot : null
+        return {
+          snapshot,
+          stations: rows.map((row) => ({
+            ...row, lead: true,
+            verification: row.verification ? { ...row.verification, live_verified: false } : row.verification,
+            ...(snapshot && !row.detail_snapshot ? { detail_snapshot: snapshot } : null),
+          })),
+        }
+      }))
+      const byId = new Map<string, Station>()
+      let snapshot: string | null = null
+      for (const p of pages) { if (p.snapshot) snapshot = p.snapshot; for (const r of p.stations) byId.set(r.id, r) }
+      return { stations: [...byId.values()], snapshot }
+    },
+    enabled: enabled && unique.length > 0, staleTime: 30000, retry: false,
+  })
+}
 
 /** Listing records for saved chargers absent from the results, keyed by charger ID. */
-export function chargerListingQueryOptions(ids: string[]) {
+export function chargerListingQueryOptions(ids: string[], enabled = true) {
+  const unique = [...new Set(ids.filter(Boolean))].sort()
   return queryOptions({
-    queryKey: ['charger-listing', ids],
+    queryKey: ['charger-listing', unique] as const,
     queryFn: async ({ signal }) => {
-      const batches: string[][] = []
-      for (let at = 0; at < ids.length; at += CHARGER_LISTING_BATCH) batches.push(ids.slice(at, at + CHARGER_LISTING_BATCH))
-      const pages = await Promise.all(batches.map((batch) => getJSON<{ chargers: Record<string, ChargerListing> }>(
+      const pages = await Promise.all(batchIds(unique).map((batch) => getJSON<{ chargers: Record<string, ChargerListing> }>(
         `/api/charger-listing?${new URLSearchParams({ ids: batch.join(',') })}`, 15000, signal)))
       return Object.assign({}, ...pages.map((page) => page.chargers)) as Record<string, ChargerListing>
     },
-    enabled: ids.length > 0,
+    enabled: enabled && unique.length > 0,
     staleTime: 10 * 60 * 1000,
     retry: false,
   })
