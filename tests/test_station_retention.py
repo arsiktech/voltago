@@ -591,7 +591,12 @@ class ServingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.row = {**station("gone", is_free=True, is_cheap=True, status="AVAILABLE", available=2, merged_ids=["alias"],
                               current_price_min=0.1, price_min=0.0, price_label="Free", free_condition="Free for all",
-                              charge_claim={"summary": "Free", "source": "x", "url": "https://x.example"}),
+                              charge_claim={"summary": "Free", "source": "x", "url": "https://x.example"},
+                              charge_price_claims=[{"price_min": .35, "source": "x", "source_url": "https://x.example"}],
+                              resolved_tariff={"source": "x", "source_url": "https://x.example", "fetched_at": None,
+                                               "price_min": .35, "rates": [{"eur_per_kwh": .35, "current": "ac",
+                                                                            "eligibility": "eligible", "restrictions": {}}]},
+                              tariff_details={"energy_eur_per_kwh": .35, "text": "0.35 €/kWh"}),
                     MARKER: {"source": SOURCE, "last_listed_at": "2026-11-04T12:37:55Z",
                              "first_absent_at": "2026-11-04T18:34:24Z", "clock_since": "2026-11-04T18:34:24Z"}}
         self.meta = {"generated_at": stamp(T0), "records": [station("listed")], RETAINED_KEY: [deepcopy(self.row)],
@@ -609,6 +614,9 @@ class ServingTests(unittest.TestCase):
             self.assertEqual((found["status"], found["available"], found["is_free"], found["is_cheap"]),
                              ("VERIFY", 0, False, False))
             self.assertNotIn("current_price_min", found)
+            self.assertNotIn("resolved_tariff", found)
+            self.assertNotIn("charge_price_claims", found)
+            self.assertNotIn("tariff_details", found)
         self.assertIsNone(server.retained_station("listed"))
         self.assertEqual(self.meta[RETAINED_KEY][0], self.row)
 
@@ -650,13 +658,15 @@ class ServingTests(unittest.TestCase):
         self.assertEqual(result["structured"]["no_longer_listed"]["last_listed_at"], "2026-11-04T12:37:55Z")
 
     def test_get_charger_gives_an_agent_no_price_to_quote(self) -> None:
-        price = agent_mcp.get_charger({"id": "gone"}, server)["structured"]["price"]
+        result = agent_mcp.get_charger({"id": "gone"}, server)
+        price = result["structured"]["price"]
         self.assertFalse(price["is_free"])
         self.assertIsNone(price["lowest_published_eur_kwh"])
         self.assertIsNone(price["price_now_eur_kwh"])
         self.assertIsNone(price["note"])
         self.assertIsNone(price["source"])
         self.assertNotIn("free", str(price["label"]).lower())
+        self.assertNotIn("0.35", json.dumps(result))
 
     def test_get_charger_echoes_no_old_source_claim(self) -> None:
         self.meta[RETAINED_KEY][0]["sources"][0]["evidence"] = "Free to use at all hours"
