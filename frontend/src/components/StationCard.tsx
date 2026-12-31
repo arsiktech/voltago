@@ -44,6 +44,7 @@ import {
 import { DecisionPill } from './DecisionPill'
 import { ConnectorChips } from './ConnectorChips'
 import { cardCautions, parkingText, stationPrice } from '../lib/stationPresentation'
+import { STALE_FRESHNESS_MESSAGE } from '../lib/staleFreshness'
 const StationDetails = lazy(() => import('./StationDetails'))
 
 /** Keep the card and its source/Maps actions usable if the optional chunk fails. */
@@ -337,6 +338,9 @@ function StationCardBase({
             </span>
           )}
         </div>
+        {st.stale_projected && (
+          <p data-stale-notice className="mt-2 text-xs text-muted">{STALE_FRESHNESS_MESSAGE}</p>
+        )}
 
         <div className="mt-2 flex items-start gap-1.5 text-xs leading-relaxed [overflow-wrap:anywhere]"
           style={{ color: isParkingRisk(st) ? 'var(--check)' : 'var(--muted)' }}>

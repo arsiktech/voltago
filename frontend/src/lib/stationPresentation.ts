@@ -9,6 +9,10 @@ export interface CardCaution {
 
 /** Presentation only. Never changes the server's decision, price or ranking. */
 export function cardCautions(st: Station): CardCaution[] {
+  if (st.stale_projected) {
+    const access = privateAccess(st)
+    return access ? [{ label: access.short, detail: access.label, tone: 'warn' }] : []
+  }
   const cautions: CardCaution[] = []
   const a = availability(st)
   if (st.source_reported_unavailable ||
@@ -28,6 +32,7 @@ export function cardCautions(st: Station): CardCaution[] {
 
 /** Keep the parking quote separate from the tariff, including when another caution wins. */
 export function parkingText(st: Station): string {
+  if (st.stale_projected) return 'Verify on site'
   const parking = st.parking
   const label = parking?.label?.trim() || (parking?.paid ? 'Paid parking' : isParkingRisk(st) ? 'Check restrictions' : '')
   const cost = parking?.cost_hint?.trim() || st.parking_claim?.cost_hint?.trim()
@@ -56,6 +61,7 @@ export function groupedConnectors(connectors: Connector[]): string[] {
 
 /** Map pins contain a verified price and at most a short power hint. */
 export function mapPinPreview(st: Station): { price: string; detail: string } | null {
+  if (st.stale_projected) return null
   if (!hasVerifiedPrice(st)) return null
   if (finderPrice(st) === null) return null
   return { price: priceText(st), detail: powerText(st.connector_summary?.max_power_kw ?? st.max_power_kw) }
@@ -72,6 +78,7 @@ function publishedTariffText(st: Station): string | null {
 
 /** A popup can explain a published tariff without granting it verified map-pin authority. */
 export function stationPrice(st: Station): { label: string; value: string; notes: string[] } {
+  if (st.stale_projected) return { label: 'Charging price', value: 'Unavailable', notes: [] }
   const price = priceText(st)
   const value = price === '—'
     ? (tariffWindow(st)?.currentlyCheap === false ? null : publishedTariffText(st)) || 'Unknown'

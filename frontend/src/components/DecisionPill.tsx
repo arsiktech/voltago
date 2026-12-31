@@ -3,6 +3,7 @@ import { Ban, Check, Clock, MapPin, ShieldAlert } from 'lucide-react'
 import type { DecisionLevel, Station } from '../types'
 import { DECISION_META, displayDecisionLevel } from '../lib/format'
 import { popIn, quickEase } from '../lib/motion'
+import { STALE_FRESHNESS_MESSAGE } from '../lib/staleFreshness'
 
 const ICONS: Record<DecisionLevel, typeof Check> = {
   go: Check,
@@ -14,15 +15,18 @@ const ICONS: Record<DecisionLevel, typeof Check> = {
 
 export function DecisionPill({ st }: { st: Station }) {
   const reduceMotion = useReducedMotion()
-  const level = displayDecisionLevel(st)
+  const stale = st.stale_projected === true
+  const level: DecisionLevel = stale ? 'verify' : displayDecisionLevel(st)
   const meta = DECISION_META[level]
-  const decision = st.decision?.level === level ? st.decision : null
-  const label = decision?.label || meta.label
+  const decision = !stale && st.decision?.level === level ? st.decision : null
+  const label = stale ? 'Verify on site' : decision?.label || meta.label
+  const title = stale ? STALE_FRESHNESS_MESSAGE : decision?.reason || ''
   const Icon = ICONS[level]
   return (
     <motion.span
       className={`pill ${meta.cls}`}
-      title={decision?.reason || ''}
+      data-stale-decision={stale ? 'true' : undefined}
+      title={title}
       variants={popIn(Boolean(reduceMotion), 0.96)}
       initial="hidden"
       animate="show"

@@ -2,8 +2,14 @@ import { Component, Suspense, lazy, useCallback, useEffect, useLayoutEffect, use
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { ChevronDown, LocateFixed, Moon, RefreshCw, Search, Sun, ArrowUpRight, List, Map as MapIcon } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
-import { chargerListingQueryOptions, publicTransportErrorMessage, useChargers } from './lib/api'
+import { chargerListingQueryOptions, chargersQueryKey, publicTransportErrorMessage, useChargers } from './lib/api'
 import { discoveryRows, readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
+import {
+  isQueryStaleForMode,
+  projectStationRowForDisplay,
+  useFreshnessState,
+  type FreshnessMode,
+} from './lib/staleFreshness'
 import { boxAround, containsCoordinate, isLiveBbox, normalizeBbox, widerBoxAround } from './lib/geo'
 import {
   DEFAULT_FILTERS,
@@ -374,7 +380,10 @@ export default function App() {
     const timer = setTimeout(() => setRequestMaxPrice(filters.maxPrice), 250)
     return () => clearTimeout(timer)
   }, [filters.maxPrice])
-  const requestFilters = { ...filters, maxPrice: requestMaxPrice }
+  const requestFilters = useMemo(
+    () => ({ ...filters, maxPrice: requestMaxPrice }),
+    [filters, requestMaxPrice],
+  )
   const [search, setSearch] = useState('')
   const searchRef = useRef<HTMLInputElement>(null)
   const [showSaved, setShowSaved] = useState(false)
@@ -430,31 +439,47 @@ export default function App() {
 
   // Keep the one privacy-safe offline catalogue observed independently of GPS
   // and viewport queries. Those queries are deliberately never persisted by SW.
-  const catalogue = useChargers({
-    filters: DEFAULT_FILTERS, overview: true, compact: true, bbox: REGIONS[0].bbox,
-  })
-  const inventory = useChargers({
-    filters: DEFAULT_FILTERS, overview: true, compact: true,
-    bbox: committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox,
-  })
-  const query = useChargers({
-    filters: requestFilters,
-    coords: overview ? null : origin?.coords,
-    bbox: overview ? (committedBbox ?? viewport?.bbox) : committedBbox,
-    overview,
-    compact: overview,
-  })
+  const catalogueQueryArgs = useMemo(
+    () => ({ filters: DEFAULT_FILTERS, overview: true, compact: true, bbox: REGIONS[0].bbox }),
+    [],
+  )
+  const inventoryQueryArgs = useMemo(
+    () => ({
+      filters: DEFAULT_FILTERS,
+      overview: true,
+      compact: true,
+      bbox: committedBbox ?? viewport?.bbox ?? REGIONS[0].bbox,
+    }),
+    [committedBbox, viewport],
+  )
+  const primaryQueryArgs = useMemo(
+    () => ({
+      filters: requestFilters,
+      coords: overview ? null : origin?.coords,
+      bbox: overview ? (committedBbox ?? viewport?.bbox) : committedBbox,
+      overview,
+      compact: overview,
+    }),
+    [requestFilters, overview, origin, committedBbox, viewport],
+  )
+  const instantQueryArgs = useMemo(
+    () => ({
+      filters: requestFilters,
+      bbox: committedBbox,
+      overview: true,
+      compact: true,
+      enabled: !overview,
+    }),
+    [requestFilters, committedBbox, overview],
+  )
+  const catalogue = useChargers(catalogueQueryArgs)
+  const inventory = useChargers(inventoryQueryArgs)
+  const query = useChargers(primaryQueryArgs)
   // Intelligence-first render: in live mode a parallel leads-only overview query (no live
   // fetch — served from the cached intel DB, ~instant) paints source-backed leads while the
   // bounded live-source fetch runs. Swapped in place when live data arrives;
   // leads are honestly labeled "Not live" throughout.
-  const instant = useChargers({
-    filters: requestFilters,
-    bbox: committedBbox,
-    overview: true,
-    compact: true,
-    enabled: !overview,
-  })
+  const instant = useChargers(instantQueryArgs)
   const data = query.data
   const { data: effectiveData, usingInstant, liveFailed } = useMemo(
     () =>
@@ -542,13 +567,72 @@ export default function App() {
     setCommittedBbox(viewport.bbox)
   }
 
-  const allRows: Station[] = useMemo(
+  const freshness = useFreshnessState()
+  const primaryMode: FreshnessMode = overview ? 'overview' : 'live'
+  const primaryQueryKey = useMemo(() => chargersQueryKey(primaryQueryArgs), [primaryQueryArgs])
+  const inventoryQueryKey = useMemo(() => chargersQueryKey(inventoryQueryArgs), [inventoryQueryArgs])
+  const instantQueryKey = useMemo(() => chargersQueryKey(instantQueryArgs), [instantQueryArgs])
+  const catalogueQueryKey = useMemo(() => chargersQueryKey(catalogueQueryArgs), [catalogueQueryArgs])
+
+  const effectiveSource =
+    effectiveData && effectiveData === query.data
+      ? { mode: primaryMode, key: primaryQueryKey, result: query }
+      : effectiveData && effectiveData === instant.data
+        ? { mode: 'overview' as const, key: instantQueryKey, result: instant }
+        : effectiveData && effectiveData === inventory.data
+          ? { mode: 'overview' as const, key: inventoryQueryKey, result: inventory }
+          : effectiveData && effectiveData === catalogue.data
+            ? { mode: 'overview' as const, key: catalogueQueryKey, result: catalogue }
+            : { mode: primaryMode, key: primaryQueryKey, result: query }
+
+  const staleActive =
+    isQueryStaleForMode(freshness, primaryMode, primaryQueryKey, effectiveData, {
+      isPlaceholderData: query.isPlaceholderData,
+      dataUpdatedAt: query.dataUpdatedAt,
+      isError: query.isError,
+      isPaused: query.isPaused,
+      failureCount: query.failureCount,
+    }) ||
+    (effectiveSource.result !== query &&
+      isQueryStaleForMode(freshness, effectiveSource.mode, effectiveSource.key, effectiveData, {
+        isPlaceholderData: effectiveSource.result.isPlaceholderData,
+        dataUpdatedAt: effectiveSource.result.dataUpdatedAt,
+        isError: effectiveSource.result.isError,
+        isPaused: effectiveSource.result.isPaused,
+        failureCount: effectiveSource.result.failureCount,
+      }))
+
+  const inventoryStaleActive =
+    staleActive ||
+    isQueryStaleForMode(freshness, 'overview', inventoryQueryKey, inventory.data, {
+      isPlaceholderData: inventory.isPlaceholderData,
+      dataUpdatedAt: inventory.dataUpdatedAt,
+      isError: inventory.isError,
+      isPaused: inventory.isPaused,
+      failureCount: inventory.failureCount,
+    })
+
+  const projectRow = useCallback(
+    (st: Station): Station => projectStationRowForDisplay(st, staleActive),
+    [staleActive],
+  )
+  const projectInventoryRow = useCallback(
+    (st: Station): Station => projectStationRowForDisplay(st, inventoryStaleActive),
+    [inventoryStaleActive],
+  )
+
+  const rawAllRows: Station[] = useMemo(
     () =>
       sortNearbyBySafetyAndDistance(
         [...(effectiveData?.stations || []), ...(effectiveData?.leads || [])],
         !overview ? (origin?.coords ?? null) : null,
       ),
     [effectiveData, origin, overview],
+  )
+
+  const allRows: Station[] = useMemo(
+    () => rawAllRows.map(projectRow),
+    [rawAllRows, projectRow],
   )
 
   // Shared chip-filtered rows. The list can still show weaker leads with honest labels;
@@ -558,9 +642,13 @@ export default function App() {
     () => allRows.filter((st) => passesFilters(st, filters, '')),
     [allRows, filters],
   )
-  const mapRows = useMemo(() => discoveryRows(inventory.data?.leads || [], allRows)
+  const inventoryLeads = useMemo(
+    () => (inventory.data?.leads || []).map(projectInventoryRow),
+    [inventory.data, projectInventoryRow],
+  )
+  const mapRows = useMemo(() => discoveryRows(inventoryLeads, allRows)
     .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && passesFilters(st, filters, '') && isMapLocationVerified(st)),
-    [inventory.data, allRows, filters, showSaved, signedIn, savedIds])
+    [inventoryLeads, allRows, filters, showSaved, signedIn, savedIds])
   // Region shortcuts and location searches own their bounds independently of the map.
   // Intentional map exploration clears an overview region to follow the visible bounds;
   // camera-only changes (selection/resize) must not silently alter the chosen search area.
@@ -618,12 +706,17 @@ export default function App() {
   const noLiveMatches = visibleRows.length > 0 && !visibleRows.some(hasLiveStatus)
   const sourceBackedOnly = usingInstant || liveFailed || responseNotLive || noLiveMatches
   const trustIsNotLive = overview || sourceBackedOnly
+  const rawVisibleCacheStale = useMemo(() => {
+    if (!noLiveMatches) return false
+    const visibleIds = new Set(visibleRows.map(row => row.id))
+    return rawAllRows.some(row => visibleIds.has(row.id) && row.cache_stale === true)
+  }, [noLiveMatches, rawAllRows, visibleRows])
   const trustStatus = statusTrustSummary({
     overview,
     sourceBackedOnly,
     isFetching: query.isFetching,
-    stale: effectiveData?.cache?.stale === true || (noLiveMatches && visibleRows.some(row => row.cache_stale)),
-    mixedLive: responseMixedLive && !noLiveMatches,
+    stale: freshness.offline || effectiveData?.cache?.stale === true || rawVisibleCacheStale,
+    mixedLive: !staleActive && responseMixedLive && !noLiveMatches,
     updated,
     liveReady,
     leadCount,
@@ -669,6 +762,18 @@ export default function App() {
   const scopeLabel = panelRows.length === 1 ? resultScopeLabel(filters).replace('chargers', 'charger') : resultScopeLabel(filters)
   const firstRouteReady = routeReadyRows[0]
   const overviewFailed = overview && (query.isError || query.isPaused) && Boolean(effectiveData)
+  const bannerCache = useMemo(() => {
+    if (!freshness.offline && !freshness.awaitingOnlineRecovery && !staleActive) {
+      return effectiveData?.cache
+    }
+    if (freshness.offline) {
+      return { ...(effectiveData?.cache || {}), stale: true, offline: true }
+    }
+    if (overviewFailed || liveFailed) {
+      return effectiveData?.cache
+    }
+    return { ...(effectiveData?.cache || {}), stale: true }
+  }, [effectiveData?.cache, freshness.offline, freshness.awaitingOnlineRecovery, staleActive, overviewFailed, liveFailed])
   const areaMotionKey = overview ? 'overview' : committedBbox ? bboxKey(committedBbox) : 'nearby'
   const flowHintAction = overview && (geo.status === 'denied' || geo.status === 'unavailable')
     ? requestLocation
@@ -1224,7 +1329,7 @@ export default function App() {
                   onClick={() => query.refetch()}>Retry refresh</button>
               </div>
             )}
-            <CoverageBanner coverage={coverage} cache={effectiveData?.cache} />
+            <CoverageBanner coverage={coverage} cache={bannerCache} />
             {effectiveData?.meta?.truncated && (
               <p role="status" className="text-xs leading-relaxed text-muted">
                 Partial results. Zoom in for more.

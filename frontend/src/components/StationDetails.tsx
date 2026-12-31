@@ -3,6 +3,7 @@ import type { Station } from '../types'
 import { stationDetailsQueryOptions, TransportError } from '../lib/api'
 import { connectorInventoryText, stationPhoto } from '../lib/format'
 import { stationTitle } from '../lib/provider'
+import { projectStationForStaleDisplay } from '../lib/staleFreshness'
 import { stationSourceReference } from '../lib/stationSource'
 import { SourceProvenance } from './SourceProvenance'
 import { VehicleEstimate } from './VehicleEstimate'
@@ -10,15 +11,20 @@ import { PriceEvidence } from './PriceEvidence'
 import { StationConditions } from './StationConditions'
 
 function Evidence({ st }: { st: Station }) {
-  const photo = stationPhoto(st)
+  const display = st.stale_projected ? projectStationForStaleDisplay(st) : st
+  const photo = display.stale_projected ? null : stationPhoto(display)
   return <>
-    <PriceEvidence items={st.price_evidence} />
-    {st.connectors && st.connectors.length > 0 && (
+    {!display.stale_projected && <PriceEvidence items={display.price_evidence} />}
+    {display.connectors && display.connectors.length > 0 && (
       <section className="mt-3 space-y-2" aria-label="Connector inventory">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Connectors</h3>
         <ul className="space-y-1.5 text-sm text-fg-soft">
-          {st.connectors.map((connector, index) => {
-            const source = stationSourceReference(st, connector.source_url, st.source_details?.source_name || st.source)
+          {display.connectors.map((connector, index) => {
+            const source = stationSourceReference(
+              display,
+              connector.source_url,
+              display.stale_projected ? undefined : (display.source_details?.source_name || display.source),
+            )
             return <li key={`${connector.connector_id || 'connector'}:${index}`}>
               <span>{connectorInventoryText(connector)}</span>
               {connector.connector_id && <span className="block text-xs text-muted">Port {connector.connector_id}</span>}
@@ -33,12 +39,12 @@ function Evidence({ st }: { st: Station }) {
     {photo && (
       <div className="mt-3 overflow-hidden rounded-xl border border-border bg-surface-2"
         title={`Public source photo via ${photo.source}. May be stale; onsite view wins.`}>
-        <img src={photo.src} alt={`${stationTitle(st)} public source photo`} loading="lazy"
+        <img src={photo.src} alt={`${stationTitle(display)} public source photo`} loading="lazy"
           className="h-28 w-full object-cover"
           onError={(e) => { e.currentTarget.parentElement?.classList.add('hidden') }} />
       </div>
     )}
-    <SourceProvenance st={st} />
+    <SourceProvenance st={display} />
   </>
 }
 
@@ -47,6 +53,7 @@ function DeferredEvidence({ st, snapshot }: { st: Station; snapshot: string }) {
   const query = useQuery(stationDetailsQueryOptions(st.id, snapshot))
   const changed = query.error instanceof TransportError && query.error.status === 409
   const waiting = query.isPending || query.isFetching
+  const stale = st.stale_projected === true
   // A failed/paused refresh must not turn cached evidence into a fresh claim.
   if (query.isPaused || query.isError || waiting) {
     return <>
@@ -62,16 +69,18 @@ function DeferredEvidence({ st, snapshot }: { st: Station; snapshot: string }) {
           </button>
         )}
       </div>
-      <PriceEvidence items={st.price_evidence} />
-      <SourceProvenance st={st} />
+      {!stale && !query.isPaused && !query.isError && <PriceEvidence items={st.price_evidence} />}
+      <SourceProvenance st={stale ? projectStationForStaleDisplay(st) : st} />
     </>
   }
-  return <Evidence st={{ ...query.data, price_evidence: query.data.price_evidence ?? st.price_evidence }} />
+  const resolved = { ...query.data, price_evidence: query.data.price_evidence ?? st.price_evidence }
+  return <Evidence st={stale ? projectStationForStaleDisplay(resolved) : resolved} />
 }
 
 /** Only mounted by an open disclosure. Directory detail never replaces the card/live row. */
 export default function StationDetails({ st }: { st: Station }) {
-  return <><StationConditions st={st} /><VehicleEstimate st={st} />{st.detail_snapshot
-    ? <DeferredEvidence key={`${st.id}:${st.detail_snapshot}`} st={st} snapshot={st.detail_snapshot} />
-    : <Evidence st={st} />}</>
+  const display = st.stale_projected ? projectStationForStaleDisplay(st) : st
+  return <><StationConditions st={display} />{!display.stale_projected && <VehicleEstimate st={display} />}{display.detail_snapshot
+    ? <DeferredEvidence key={`${display.id}:${display.detail_snapshot}`} st={display} snapshot={display.detail_snapshot} />
+    : <Evidence st={display} />}</>
 }

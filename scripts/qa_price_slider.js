@@ -52,9 +52,9 @@ const rows = [
   station("contradictory-free", 0.80, { is_free: true }),
 ];
 const cappedIds = {
-  18: ["reported-free", "cached-ten", "eighteen"],
-  40: ["reported-free", "cached-ten", "eighteen", "forty"],
-  65: ["reported-free", "cached-ten", "eighteen", "forty", "sixty-five"],
+  18: ["reported-free", "eighteen"],
+  40: ["reported-free", "eighteen", "forty"],
+  65: ["reported-free", "eighteen", "forty", "sixty-five"],
 };
 const countSelector = "h1 span.tabular-nums";
 
@@ -221,7 +221,7 @@ async function runCase(browser, theme, width) {
   assert(await allTrigger.evaluate(el => el === document.activeElement), "Reset does not drop focus");
   assert.equal(await priceTrigger.getAttribute("aria-label"), "Charging price");
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The price dialog cannot overflow mobile or desktop");
-  results.push({ theme, width, caps: [0.18, 0.40, 0.65], requests, nativeKeyboard: true, noLimitAndClear: true, freeWithoutNumericTariff: true, unknownExcludedUnderCap: true, contradictoryFreeExcludedUnderCap: true, cachedRowsNotLive: true, separateQueryCache: true, bothOpenersReturnFocus: true });
+  results.push({ theme, width, caps: [0.18, 0.40, 0.65], requests, nativeKeyboard: true, noLimitAndClear: true, freeWithoutNumericTariff: true, unknownExcludedUnderCap: true, contradictoryFreeExcludedUnderCap: true, staleLeadExcludedUnderCap: true, cachedRowsNotLive: true, separateQueryCache: true, bothOpenersReturnFocus: true });
   await context.close();
 }
 
