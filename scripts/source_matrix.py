@@ -21,6 +21,11 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+try:
+    from .source_transport import PUBLIC_LIVE_URLS
+except ImportError:
+    from source_transport import PUBLIC_LIVE_URLS
+
 UNCERTAIN_KM = 0.08
 MAX_LOCATIONS = 150
 
@@ -36,6 +41,11 @@ FUTURE_TOLERANCE = timedelta(minutes=5)
 FAILED_AREA_MARGIN_KM = 1.0
 # Per-station detail files of network sources. A failed one loses detail, not the listing.
 DETAIL_ONLY_FILES = re.compile(r"zunder_location_\d+\.json")
+# Networks with one authoritative inventory file. Match the adapter's cache name, URL
+# and TTL for retention only. Status and pricing fetches still count in matrix health.
+NETWORK_LISTINGS = {
+    "endolla": ("barcelona_endolla_locations.json", PUBLIC_LIVE_URLS["endolla-static"], timedelta(hours=1)),
+}
 
 SPAIN = (27.4, -18.4, 43.9, 4.5)
 CANARIES = (27.4, -18.4, 29.5, -13.3)
@@ -184,6 +194,32 @@ def _overpass_area(url: Any) -> Optional[Tuple[float, float, float, float]]:
     return (south, west, north, east) if south < north and west < east else None
 
 
+def checked_fetch_artifacts(intel: dict) -> List[dict]:
+    """Validate the entire collection, including files that do not decide listings."""
+    evidence = intel.get("fetch_evidence", {})
+    if not isinstance(evidence, dict):
+        raise ValueError("fetch_evidence must be an object")
+    artifacts = evidence.get("artifacts", [])
+    if not isinstance(artifacts, list):
+        raise ValueError("fetch_evidence.artifacts must be a list")
+    for i, artifact in enumerate(artifacts):
+        if not isinstance(artifact, dict):
+            raise ValueError(f"fetch_evidence.artifacts[{i}] must be an object")
+        if artifact.get("cache") is not None and not isinstance(artifact["cache"], dict):
+            raise ValueError(f"fetch_evidence.artifacts[{i}].cache must be an object or null")
+    return artifacts
+
+
+def fetch_artifacts(intel: dict, *, errors: Optional[List[str]] = None) -> List[dict]:
+    """A malformed bundle cannot prove absence. Dropping one bad tile could hide a failure."""
+    try:
+        return checked_fetch_artifacts(intel)
+    except ValueError as exc:
+        if errors is not None:
+            errors.append(str(exc))
+        return []
+
+
 def failed_areas(intel: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
     """OpenStreetMap listing tiles served from a cached copy whose area and time are both known.
 
@@ -191,8 +227,8 @@ def failed_areas(intel: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
     nothing then shows which locations it could affect.
     """
     areas: Dict[str, List[Dict[str, Any]]] = {}
-    for artifact in (intel.get("fetch_evidence") or {}).get("artifacts") or []:
-        if not isinstance(artifact, dict) or not (artifact.get("cache") or {}).get("fallback"):
+    for artifact in fetch_artifacts(intel):
+        if not (artifact.get("cache") or {}).get("fallback"):
             continue
         if _cache_column(artifact.get("cache_name")) != "osm":
             continue
@@ -234,9 +270,7 @@ def column_fetches(intel: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     so one fresh file cannot make the whole source look fresh.
     """
     parts: Dict[str, Dict[str, Tuple[str, bool]]] = {}
-    for artifact in (intel.get("fetch_evidence") or {}).get("artifacts") or []:
-        if not isinstance(artifact, dict):
-            continue
+    for artifact in fetch_artifacts(intel):
         column = _cache_column(artifact.get("cache_name"))
         stamp = clock(artifact.get("fetched_at"))
         if not column or not stamp or not stamp.endswith("Z"):
@@ -268,7 +302,7 @@ def stale_columns(intel: Dict[str, Any], now: datetime) -> Dict[str, str]:
     An unusable time on any listing file fails closed, because that file could be the oldest.
     """
     stale: Dict[str, str] = {}
-    artifacts = [a for a in (intel.get("fetch_evidence") or {}).get("artifacts") or [] if isinstance(a, dict)]
+    artifacts = fetch_artifacts(intel)
     # A failed tile with a known area is judged where it applies, not across its whole column.
     local = {failed["file"] for areas in failed_areas(intel).values() for failed in areas}
     for column in COLUMNS:
@@ -302,16 +336,18 @@ def stale_columns(intel: Dict[str, Any], now: datetime) -> Dict[str, str]:
     return stale
 
 
-def _listing_artifact(artifact: Any) -> bool:
-    """Whether a fetched file decides which stations a source lists. Detail pages only add facts."""
-    if not isinstance(artifact, dict):
+def _fresh_network_listing(artifact: dict, url: str, ttl: timedelta, now: datetime) -> bool:
+    """Only a successful inventory fetch inside its own cache lifetime can prove a loss."""
+    cache = artifact.get("cache")
+    age = artifact.get("age_seconds")
+    stamp = clock(artifact.get("fetched_at"))
+    if (artifact.get("url") != url or artifact.get("error") or not isinstance(cache, dict)
+            or not isinstance(cache.get("hit"), bool) or cache.get("fallback") is not False
+            or cache.get("stale") is not False or type(age) not in (int, float) or not 0 <= age < ttl.total_seconds()
+            or not stamp or not stamp.endswith("Z")):
         return False
-    column = _cache_column(artifact.get("cache_name"))
-    if column is None:
-        return False
-    name = str(artifact.get("cache_name")).lower()
-    prefix = next(c.get("listing_files") for c in COLUMNS if c["id"] == column)
-    return name.startswith(prefix) if prefix else not DETAIL_ONLY_FILES.fullmatch(name)
+    fetched = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    return -FUTURE_TOLERANCE <= now - fetched < ttl
 
 
 def absence_proof(intel: Dict[str, Any], now: datetime) -> Dict[str, Any]:
@@ -325,13 +361,20 @@ def absence_proof(intel: Dict[str, Any], now: datetime) -> Dict[str, Any]:
         column = ADAPTER_COLUMNS.get(error.get("source")) if isinstance(error, dict) else None
         if column:
             columns.add(column)
-    for artifact in (intel.get("fetch_evidence") or {}).get("artifacts") or []:
-        if not _listing_artifact(artifact):
+    for artifact in fetch_artifacts(intel):
+        name = str(artifact.get("cache_name") or "").lower()
+        column = _cache_column(name)
+        if not column or DETAIL_ONLY_FILES.fullmatch(name):
             continue
-        column = _cache_column(artifact.get("cache_name"))
-        evidence.add(column)
-        if (artifact.get("cache") or {}).get("fallback") and str(artifact.get("cache_name")).lower() not in local:
+        if column in NETWORK_LISTINGS:
+            listing, url, ttl = NETWORK_LISTINGS[column]
+            if name != listing:
+                continue
+            if not _fresh_network_listing(artifact, url, ttl, now):
+                columns.add(column)
+        elif (artifact.get("cache") or {}).get("fallback") and name not in local:
             columns.add(column)
+        evidence.add(column)
     return {"columns": columns, "evidence": evidence, "areas": failed_areas(intel)}
 
 
@@ -363,8 +406,8 @@ def degraded_columns(intel: Dict[str, Any], records: Iterable[Dict[str, Any]]) -
         column = ADAPTER_COLUMNS.get(error.get("source")) if isinstance(error, dict) else None
         if column:
             degraded[column] = "The latest build of this source failed or was partial."
-    for artifact in (intel.get("fetch_evidence") or {}).get("artifacts") or []:
-        if not isinstance(artifact, dict) or not (artifact.get("cache") or {}).get("fallback"):
+    for artifact in fetch_artifacts(intel):
+        if not (artifact.get("cache") or {}).get("fallback"):
             continue
         column = _cache_column(artifact.get("cache_name"))
         if str(artifact.get("cache_name")).lower() in local:

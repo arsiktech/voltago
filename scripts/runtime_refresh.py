@@ -21,6 +21,7 @@ import uuid
 
 import auto_refresh as shared
 from json_recordset import load_json_recordset
+from source_matrix import checked_fetch_artifacts
 from source_policy import load_source_policy_exclusions
 from station_identity import preserve_record_ids
 from station_retention import apply_retention, identity_baseline
@@ -183,6 +184,7 @@ def initialize(root: Path, state: Path) -> int:
         for name, path in baseline.items():
             shared.copy_fsync(path, run / name)
         payload = dataset_summary(run / "free_intelligence.json")
+        checked_fetch_artifacts(payload)
         if not payload["record_count"]:
             raise RuntimeError("cannot initialize an empty dataset")
         if is_global_dataset(payload):
@@ -331,7 +333,8 @@ def refresh(root: Path, state: Path, timeout: float, *, dry_run: bool = False,
             receipt["candidate_records"] = payload["record_count"]
             receipt["source_adapter_counts"] = payload.get("source_adapter_counts", {})
             receipt["collector_errors"] = payload.get("errors", [])
-            receipt["fetch_evidence_summary"] = (payload.get("fetch_evidence") or {}).get("summary", {})
+            evidence = payload.get("fetch_evidence")
+            receipt["fetch_evidence_summary"] = evidence.get("summary", {}) if isinstance(evidence, dict) else {}
             if selected == "global":
                 receipt["global_coverage"] = payload.get("global_coverage", {})
                 receipt["refresh_semantics"] = "append-only expansion; retained rows keep their original evidence age"

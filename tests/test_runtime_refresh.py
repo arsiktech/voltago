@@ -91,6 +91,13 @@ class RuntimeRefreshTests(unittest.TestCase):
             refresh.run_stage(self.root, self.run, "build", [sys.executable, "-c", "print('diagnostic'); raise SystemExit(9)"], 5)
         self.assertEqual((self.run / "build.stdout.log").read_text().strip(), "diagnostic")
 
+    def test_initialize_rejects_malformed_fetch_artifacts_before_first_switch(self):
+        db = self.root / "data/free_intelligence.json"
+        db.write_text(json.dumps({"records": [{"id": "fixture"}], "fetch_evidence": {"artifacts": [{"cache": []}]}}))
+        with self.assertRaisesRegex(ValueError, "fetch_evidence.artifacts"):
+            refresh.initialize(self.root, self.state)
+        self.assertFalse((self.state / "current").is_symlink())
+
     def test_initialize_preserves_exact_bytes_and_original_date(self):
         db = self.root / 'data/free_intelligence.json'
         db.write_text(json.dumps({'records': [{'id': 'fixture'}], 'generated_at': '2026-09-17T00:00:00Z'}))

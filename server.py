@@ -6002,6 +6002,7 @@ def source_health_summary() -> Dict[str, Any]:
     intel = load_intelligence_meta()
     raw_records = intel.get("records") or []
     errors = list(intel.get("errors") or [])
+    artifacts = source_matrix.fetch_artifacts(intel, errors=errors)
     inventory = source_health_inventory(intel, allow_index_scan=False)
     by_tier = inventory["by_tier"]
 
@@ -6028,8 +6029,7 @@ def source_health_summary() -> Dict[str, Any]:
         "cache_fallbacks": [
             {"cache_name": artifact.get("cache_name"), "url": artifact.get("url"),
              "fetched_at": artifact.get("fetched_at"), "error": artifact.get("error")}
-            for artifact in ((intel.get("fetch_evidence") or {}).get("artifacts") or [])
-            if isinstance(artifact, dict) and (artifact.get("cache") or {}).get("fallback")
+            for artifact in artifacts if (artifact.get("cache") or {}).get("fallback")
         ],
         "source_manifest": (intel.get("global_coverage") or {}).get("source_manifests") or intel.get("source_manifest") or {},
         "global_coverage": intel.get("global_coverage") or {},
