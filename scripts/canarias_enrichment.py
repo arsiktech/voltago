@@ -122,6 +122,8 @@ def _set_price(record, price, summary, engine):
         "type": "free" if price == 0 else "cheap" if price is not None and price <= .25
         else "paid" if price is not None else "price_unknown", "summary": summary,
     }
+    if "resolved_tariff" in record:
+        record["resolved_tariff"] = engine.resolve_station_tariff(record)
 
 
 def apply_detail(record: dict, detail: dict, artifact, engine) -> None:
@@ -179,6 +181,8 @@ def apply_detail(record: dict, detail: dict, artifact, engine) -> None:
         record["access_claim"] = engine.access_claim_for(record)
         if record.get("price_min") == 0:
             record.update(is_free=False, price_claim_type="access_limited_free")
+            if "resolved_tariff" in record:
+                record["resolved_tariff"] = engine.resolve_station_tariff(record)
     record["hardware_claim"] = engine.hardware_claim_for(record)
     # hardware_claim_for's legacy fallback counts missing quantities as one.
     if connectors:
@@ -356,6 +360,8 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
             new.pop("tariff_details", None)
             if tariff.get("text"):
                 new["source_details"]["notes"].append("Canarias te recarga tariff: " + tariff["text"])
+        if "resolved_tariff" in new or "resolved_tariff" in record or "site_access_restrictions" in new or "site_access_restrictions" in record:
+            engine.apply_station_tariff_eligibility(new, [old, record])
         old_hardware = new.get("hardware_claim") or {}
         replace_hardware = _canarias(old_hardware) or not new.get("connectors")
         if replace_hardware and record.get("connectors"):

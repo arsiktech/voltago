@@ -612,6 +612,21 @@ class ServingTests(unittest.TestCase):
         self.assertIsNone(server.retained_station("listed"))
         self.assertEqual(self.meta[RETAINED_KEY][0], self.row)
 
+    def test_retained_station_strips_tariff_provenance_and_eligibility_fields(self) -> None:
+        self.meta[RETAINED_KEY][0]["charge_price_claims"] = [
+            {"source": "x", "source_url": "https://x.example", "price_min": 0.19}
+        ]
+        self.meta[RETAINED_KEY][0]["resolved_tariff"] = {
+            "source": "x", "source_url": "https://x.example", "price_min": 0.19,
+            "reference_eligible": True, "exclusion_reasons": [],
+        }
+        self.meta[RETAINED_KEY][0]["tariff_details"] = {"text": "0.19 €/kWh", "components": []}
+        found = server.retained_station("gone")
+        for field in ("charge_price_claims", "resolved_tariff", "tariff_details"):
+            self.assertNotIn(field, found)
+        result = agent_mcp.get_charger({"id": "gone"}, server)
+        self.assertNotIn("0.19", json.dumps(result))
+
     def test_decision_is_a_dated_lead(self) -> None:
         decision = server.decision_for(server.retained_station("gone"), live=False, vehicle_neutral=True)
         self.assertEqual(decision["level"], "lead")
