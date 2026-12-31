@@ -663,6 +663,24 @@ class ServingTests(unittest.TestCase):
         result = agent_mcp.get_charger({"id": "gone"}, server)
         self.assertNotIn("free to use", json.dumps(result).lower())
 
+    def test_retained_tariff_provenance_is_removed_only_from_served_copies(self) -> None:
+        original = self.meta[RETAINED_KEY][0]
+        fields = ("charge_price_claims", "resolved_tariff", "tariff_details", "site_access_restrictions")
+        summaries = ("ocpi_tariff_summary", "valencia_tariff_summary")
+        for field in fields:
+            original[field] = [{"price_min": .19}] if field == "charge_price_claims" else {"note": "old tariff"}
+        for field in summaries:
+            original["raw"][field] = {"energy_prices": [.19]}
+        before = deepcopy(original)
+        station = server.retained_station("alias")
+        self.assertEqual(station["raw"]["etecnic_charger_id"], "gone")
+        result = agent_mcp.get_charger({"id": "gone"}, server)
+        self.assertIsNone(result["structured"]["price"]["lowest_published_eur_kwh"])
+        for response in (station, result):
+            for key in (*fields, *summaries):
+                self.assertNotIn(key, json.dumps(response))
+        self.assertEqual(original, before)
+
     def test_intel_response_leaves_out_retained_rows_and_retirements(self) -> None:
         result = server.intelligence_response({"limit": ["1"]})
         self.assertEqual([row["id"] for row in result["records"]], ["listed"])
