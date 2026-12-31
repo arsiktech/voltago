@@ -40,6 +40,7 @@ try:
     from .source_transport import SourcePolicyBlocked, policy_urlopen
     from .station_identity import identity_keys
     from .price_evidence import enrich_price_evidence, price_evidence_counts
+    from . import site_restrictions as _sr
     from .source_attribution import stamp_row
 except ImportError:  # Direct `python3 scripts/ingest_sources.py` execution.
     from source_policy import (
@@ -52,6 +53,7 @@ except ImportError:  # Direct `python3 scripts/ingest_sources.py` execution.
     from source_transport import SourcePolicyBlocked, policy_urlopen
     from station_identity import identity_keys
     from price_evidence import enrich_price_evidence, price_evidence_counts
+    import site_restrictions as _sr
     from source_attribution import stamp_row
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2124,6 +2126,9 @@ def source_osm(records: List[Dict[str, Any]]) -> None:
         before_add = len(records)
         add_record(records, source="OpenStreetMap public tags", source_url=source_url, name=name, address=address, city=tags.get("addr:city") or "", lat=lat, lon=lon, price_min=0.0 if is_free else price, free_condition=free_condition, connector_labels=labels, max_power_kw=max_kw, status="VERIFY", reliability="community-free" if is_free else "community-cost" if price is not None else "community-price-unknown", evidence=evidence, parking_kind=parking_kind, parking_note="OSM location/hardware evidence and the separately attributed official tariff still require an onsite/provider check before routing." if movem_price is not None else "OSM community evidence; verify price, access and parking signs before routing.", raw={**tags, "osm_type": osm_type, "osm_id": osm_id, "osm_last_modified": el.get("timestamp"), "red_movem_tariff_match": movem_price is not None}, connectors=connector_rows, photos=photos, port_count=count_int(tags.get("capacity"), default=0), source_artifact=fetch_artifact_or_none(body))
         if len(records) > before_add:
+            osm_restrictions = _sr.extract_osm_site_restrictions(tags, source="OpenStreetMap public tags", source_url=source_url)
+            if osm_restrictions:
+                records[-1]["site_restrictions"] = osm_restrictions
             if el.get("timestamp"):
                 records[-1]["sources"][0]["source_last_updated"] = el["timestamp"]
             if el.get("_osm_database_at"):
@@ -2243,8 +2248,11 @@ def source_openchargemap(records: List[Dict[str, Any]]) -> None:
                 }))
             labels = sorted(set(labels))
             name = addr.get("Title") or "OpenChargeMap station"
-            status = ((poi.get("StatusType") or {}).get("Title") or "VERIFY").upper()
-            usage = ((poi.get('UsageType') or {}).get('Title') or '')
+            status_obj = poi.get("StatusType") if isinstance(poi.get("StatusType"), dict) else {}
+            usage_obj = poi.get("UsageType") if isinstance(poi.get("UsageType"), dict) else {}
+            status_title = status_obj.get("Title") if isinstance(status_obj.get("Title"), str) else ""
+            status = (status_title or "VERIFY").upper()
+            usage = usage_obj.get("Title") if isinstance(usage_obj.get("Title"), str) else ""
             evidence = f"OCM UsageCost: {usage_cost}; Status: {status}; Usage: {usage}"
             reliability = (
                 "community-access-limited" if ACCESS_LIMIT_RE.search(evidence)
@@ -2280,6 +2288,14 @@ def source_openchargemap(records: List[Dict[str, Any]]) -> None:
             add_record(records, source="OpenChargeMap public snapshot", source_url=source_page, name=name, address=addr.get("AddressLine1") or "", city=addr.get("Town") or "", lat=lat, lon=lon, price_min=price, free_condition=openchargemap_price_condition(price), connector_labels=labels, max_power_kw=max_kw, status=status, reliability=reliability, evidence=evidence, parking_kind=parking_kind, parking_note=parking_note, raw={"UUID": poi.get("UUID"), "ID": poi_id, "LastVerified": poi.get("DateLastVerified"), "DateLastStatusUpdate": poi.get("DateLastStatusUpdate"), "DateLastConfirmed": poi.get("DateLastConfirmed"), "SubmissionStatus": (poi.get("SubmissionStatus") or {}).get("Title"), "addr:postcode": addr.get("Postcode"), "UsageCost": usage_cost, "UsageType": usage, "NumberOfPoints": poi.get("NumberOfPoints"), "StatusTypeID": poi.get("StatusTypeID"), "StatusTypeTitle": (poi.get("StatusType") or {}).get("Title"), "connector_status_fields": bool(conns)}, connectors=connector_rows, photos=photos, port_count=count_int(poi.get("NumberOfPoints"), default=0), source_artifact=source_artifact)
             if len(records) == before:
                 continue
+            records[-1]["raw"].update({
+                "UsageTypeIsAccessKeyRequired": usage_obj.get("IsAccessKeyRequired"),
+                "UsageTypeIsMembershipRequired": usage_obj.get("IsMembershipRequired"),
+                "StatusTypeIsOperational": status_obj.get("IsOperational"),
+            })
+            ocm_restrictions = _sr.extract_ocm_site_restrictions(poi, source="OpenChargeMap public snapshot", source_url=source_page)
+            if ocm_restrictions:
+                records[-1]["site_restrictions"] = ocm_restrictions
             source_last_updated = raw_last_seen(records[-1].get("raw") or {})
             if source_last_updated:
                 records[-1]["sources"][0]["source_last_updated"] = source_last_updated
@@ -3728,6 +3744,38 @@ def merge_media(items: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _item_detail_dict(item: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    for container, key in (
+        (item.get("raw"), "detail"),
+        (item.get("canarias_detail_evidence"), "detail"),
+        (item.get("source_details_evidence"), "identity"),
+    ):
+        if isinstance(container, dict) and isinstance(container.get(key), dict) and container[key]:
+            return container[key]
+    return None
+
+
+def _filtered_item_site_restrictions(item: Any, base: Dict[str, Any], page_identity_matches) -> List[Dict[str, str]]:
+    if not isinstance(item, dict) or not item.get("site_restrictions"):
+        return []
+    detail = _item_detail_dict(item)
+    if detail is None:
+        return _sr.merge_site_restrictions(item.get("site_restrictions"))
+    matched, reason = page_identity_matches(base, detail)
+    same_self = item is base or (item.get("id") is not None and item.get("id") == base.get("id"))
+    if matched or (same_self and reason == "detail_identity_not_corroborated"):
+        return _sr.merge_site_restrictions(item.get("site_restrictions"))
+    sd = item.get("source_details") if isinstance(item.get("source_details"), dict) else {}
+    carried = item.get("source_details_evidence") if isinstance(item.get("source_details_evidence"), dict) else {}
+    bad = (detail.get("source_url"), detail.get("canonical_url"), sd.get("source_url"), carried.get("source_url"))
+    return [
+        e for e in _sr.exclude_restriction_urls(item.get("site_restrictions"), bad)
+        if not (e["field"].startswith("detail.") and not e["source_url"])
+    ]
+
+
 def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> None:
     """Carry station-page metadata through both merge stages without changing authority."""
     try:
@@ -3735,12 +3783,17 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
     except ImportError:
         from canarias_details import page_identity_matches
     candidates = []
+    detail_restrictions: List[Any] = []
     for item in items:
-        raw = item.get("raw") or {}
-        carried = item.get("source_details_evidence") or {}
-        overlay = item.get("canarias_detail_evidence") or {}
-        detail = raw.get("detail") or overlay.get("detail") or carried.get("identity")
-        if not item.get("source_details") or not detail or not page_identity_matches(base, detail)[0]:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+        carried = item.get("source_details_evidence") if isinstance(item.get("source_details_evidence"), dict) else {}
+        overlay = item.get("canarias_detail_evidence") if isinstance(item.get("canarias_detail_evidence"), dict) else {}
+        source_details = item.get("source_details") if isinstance(item.get("source_details"), dict) else None
+        detail = _item_detail_dict(item)
+        detail_matched = bool(detail is not None and page_identity_matches(base, detail)[0])
+        if not source_details or not detail_matched or detail is None:
             continue
         # A canonical row can keep another source's raw payload. Carry only the
         # correlated station identity and original fetch facts separately, so a
@@ -3750,24 +3803,30 @@ def merge_source_details(items: List[Dict[str, Any]], base: Dict[str, Any]) -> N
         if isinstance(detail.get("coordinates"), dict):
             identity["coordinates"] = dict(detail["coordinates"])
         proof = {"identity": identity,
-                 "source_url": item["source_details"].get("source_url") or detail.get("source_url")}
-        fetch = raw.get("detail_fetch") or overlay.get("fetch") or {}
+                 "source_url": source_details.get("source_url") or detail.get("source_url")}
+        fetch = raw.get("detail_fetch") if isinstance(raw.get("detail_fetch"), dict) else (
+            overlay.get("fetch") if isinstance(overlay.get("fetch"), dict) else {}
+        )
         fetched_at = fetch.get("fetched_at") or carried.get("fetched_at")
         if fetched_at:
             proof["fetched_at"] = fetched_at
-        cache = fetch.get("cache") or {}
+        cache = fetch.get("cache") if isinstance(fetch.get("cache"), dict) else {}
         for key in ("stale", "fallback"):
             if key in cache:
                 proof[key] = cache[key]
             elif key in carried:
                 proof[key] = carried[key]
-        tariff = item.get("tariff_details") or {}
+        tariff = item.get("tariff_details") if isinstance(item.get("tariff_details"), dict) else {}
         if proof.get("stale"):
             tariff = {}
+        detail_restrictions.append(_sr.extract_canarias_site_restrictions(
+            detail, source=item.get("source") or "Canarias te recarga public map", source_url=proof.get("source_url") or "",
+        ))
         # A metadata-only row cannot hide a known hourly/session condition.
         # Keep the input reliability order when no such condition exists.
         conditional = item.get("price_min") is None and tariff_has_conditions_or_cost(tariff)
         candidates.append((conditional, item, tariff, proof))
+    _merge_record_site_restrictions(base, items, extra=detail_restrictions)
     if not candidates:
         return
     _, item, tariff, proof = max(candidates, key=lambda candidate: candidate[0])
@@ -3789,6 +3848,22 @@ def tariff_has_conditions_or_cost(tariff: Dict[str, Any]) -> bool:
     return bool(tariff.get("conditions")) or any(
         c.get("type") in {"TIME", "MINIMUM", "FLAT"} and (fnum(c.get("price")) or 0) > 0
         for c in tariff.get("components") or [])
+
+
+def _merge_record_site_restrictions(base: Dict[str, Any], items: Iterable[Dict[str, Any]], *, extra: Iterable[Any] = ()) -> None:
+    try:
+        from .canarias_details import page_identity_matches
+    except ImportError:
+        from canarias_details import page_identity_matches
+    merged = _sr.merge_site_restrictions(
+        _filtered_item_site_restrictions(base, base, page_identity_matches),
+        *(_filtered_item_site_restrictions(item, base, page_identity_matches) for item in items if isinstance(item, dict)),
+        *extra,
+    )
+    if merged:
+        base["site_restrictions"] = merged
+    else:
+        base.pop("site_restrictions", None)
 
 
 def record_merged_ids(base: Dict[str, Any], items: Iterable[Dict[str, Any]]) -> None:
@@ -3832,6 +3907,7 @@ def record_merged_ids(base: Dict[str, Any], items: Iterable[Dict[str, Any]]) -> 
             if item.get("source_reported_unavailable"):
                 base["source_reported_unavailable"] = item["source_reported_unavailable"]
                 break
+    _merge_record_site_restrictions(base, items)
 
 
 def dedupe(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -5729,8 +5805,11 @@ def parse_mapareve_public_pages(
             port_count=len(connectors) or None,
             source_artifact=source_artifact,
         )
-        if last_updated and len(parsed) > before_add:
-            parsed[-1]["sources"][0]["source_last_updated"] = last_updated
+        if len(parsed) > before_add:
+            if reve_restrictions := _sr.extract_mapareve_site_restrictions(row, source=MAPAREVE_PUBLIC_SOURCE, source_url=MAPAREVE_PUBLIC_MAP_PAGE_URL):
+                parsed[-1]["site_restrictions"] = reve_restrictions
+            if last_updated:
+                parsed[-1]["sources"][0]["source_last_updated"] = last_updated
     if not parsed and rows:
         print(f"mapareve_public: 0 rows from {len(rows)} scanned rows (skipped: {dict(skipped)})")
     return parsed

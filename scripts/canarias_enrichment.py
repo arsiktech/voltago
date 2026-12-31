@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import time
 import urllib.request
@@ -19,8 +20,10 @@ from typing import Any
 
 try:
     from .canarias_details import parse_canarias_detail, safe_detail_url
+    from .site_restrictions import extract_canarias_site_restrictions, merge_site_restrictions
 except ImportError:
     from canarias_details import parse_canarias_detail, safe_detail_url
+    from site_restrictions import extract_canarias_site_restrictions, merge_site_restrictions
 
 SOURCE = "Canarias te recarga public map"
 MAX_BYTES = 3_000_000
@@ -179,6 +182,12 @@ def apply_detail(record: dict, detail: dict, artifact, engine) -> None:
         record["access_claim"] = engine.access_claim_for(record)
         if record.get("price_min") == 0:
             record.update(is_free=False, price_claim_type="access_limited_free")
+    restrictions = merge_site_restrictions(
+        record.get("site_restrictions"),
+        extract_canarias_site_restrictions(detail, source=SOURCE, source_url=url),
+    )
+    if restrictions:
+        record["site_restrictions"] = restrictions
     record["hardware_claim"] = engine.hardware_claim_for(record)
     # hardware_claim_for's legacy fallback counts missing quantities as one.
     if connectors:
@@ -242,6 +251,48 @@ def _hardware_quality(record: dict) -> tuple:
             sum(c.get("power_kw") is not None for c in connectors), bool(record.get("max_power_kw")))
 
 
+def _contribution_sort_key(record: dict) -> tuple:
+    raw = record.get("raw") if isinstance(record.get("raw"), dict) else {}
+    detail = raw.get("detail") if isinstance(raw.get("detail"), dict) else {}
+    return (
+        str(raw.get("source_record_id") or ""),
+        str(detail.get("canonical_url") or detail.get("source_url") or record.get("source_url") or ""),
+        str(record.get("id") or ""),
+        str(detail.get("station_name") or record.get("name") or ""),
+        str(detail.get("address") or record.get("address") or ""),
+    )
+
+
+def _contribution_matches_site(old: dict, contrib: dict, parser, engine) -> tuple[bool, bool]:
+    if not isinstance(old, dict) or not isinstance(contrib, dict):
+        return False, False
+    raw = contrib.get("raw") if isinstance(contrib.get("raw"), dict) else {}
+    detail = raw.get("detail")
+    if not isinstance(detail, dict) or not detail:
+        return False, False
+    try:
+        displacement = engine._dist_km(old, contrib)
+        old_lon = float(old.get("lon"))
+    except (KeyError, TypeError, ValueError):
+        return False, False
+    if not math.isfinite(displacement) or displacement > 0.25 or not math.isfinite(old_lon):
+        return False, False
+    prefixes = {c[:2] for c in re.findall(r"\b(?:35|38)\d{3}\b", str(detail.get("address") or ""))}
+    if (old_lon <= -16.0 and prefixes == {"35"}) or (old_lon >= -15.9 and prefixes == {"38"}):
+        return False, False
+    same_site, site_reason = parser.page_identity_matches(old, detail)
+    if same_site:
+        return True, True
+    old_raw = old.get("raw") if isinstance(old.get("raw"), dict) else {}
+    old_rid, contrib_rid = str(old_raw.get("source_record_id") or ""), str(raw.get("source_record_id") or "")
+    same_marker_id = not (old_rid and contrib_rid and old_rid != contrib_rid)
+    same_marker_position = (
+        _canarias(old) and same_marker_id and displacement <= 0.05
+        and site_reason == "detail_identity_not_corroborated"
+    )
+    return same_marker_position, False
+
+
 def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, dict]:
     """Replace only the pre-existing source contribution, preserving all identities."""
     from importlib import import_module
@@ -270,26 +321,45 @@ def overlay_payload(baseline: dict, fresh: list[dict], engine) -> tuple[dict, di
     report = {"markers": len(fresh), "recipients": len(grouped), "changed": 0, "primary_identity_held": []}
     for index, contributions in grouped.items():
         old = rows[index]
-        # Two old aliases of one marker do not represent extra sockets.
-        record = max(contributions, key=lambda r: ("detail" in r.get("raw", {}), _hardware_quality(r)))
-        detail = record.get("raw", {}).get("detail")
-        if not detail:
+        detail_contributions = [
+            c for c in contributions
+            if isinstance(c, dict) and isinstance(c.get("raw"), dict) and isinstance(c["raw"].get("detail"), dict) and c["raw"]["detail"]
+        ]
+        if not detail_contributions:
             continue
-        same_site, site_reason = parser.page_identity_matches(old, detail)
-        # Old GeoJSON names sometimes describe a different geocoder label, while
-        # the popup has the correct site. A stable marker at the same position
-        # can update that display label, after page→popup identity was checked.
-        displacement = engine._dist_km(old, record)
-        same_marker_position = (_canarias(old) and displacement <= .05
-                                and site_reason not in {"detail_floor_conflict", "detail_explicit_coordinate_conflict"})
-        if displacement > .25:
-            same_site = same_marker_position = False
-        if not same_site and not same_marker_position:
+        matched_pairs = [
+            (exact, c)
+            for c in detail_contributions
+            for ok, exact in (_contribution_matches_site(old, c, parser, engine),)
+            if ok
+        ]
+        if not matched_pairs:
             report["primary_identity_held"].append(old["id"])
             continue
+        matched_pairs.sort(key=lambda pair: _contribution_sort_key(pair[1]))
+        matched_contributions = [c for _, c in matched_pairs]
+        # Monotonically union site_restrictions across all matched contributions before picking metadata.
+        merged_restrictions = merge_site_restrictions(
+            old.get("site_restrictions"),
+            *(c.get("site_restrictions") for c in matched_contributions),
+            *(extract_canarias_site_restrictions(
+                c["raw"]["detail"], source=SOURCE,
+                source_url=c["raw"]["detail"].get("canonical_url") or c["raw"]["detail"].get("source_url") or c.get("source_url") or "",
+            ) for c in matched_contributions),
+        )
+        # Two old aliases of one marker do not represent extra sockets; pick deterministically.
+        record = min(
+            matched_pairs,
+            key=lambda pair: (not pair[0], tuple(-int(x) for x in _hardware_quality(pair[1])), _contribution_sort_key(pair[1])),
+        )[1]
+        detail = record["raw"]["detail"]
         new = copy.deepcopy(old)
+        if merged_restrictions:
+            new["site_restrictions"] = merged_restrictions
+        else:
+            new.pop("site_restrictions", None)
         refreshed_sources = {s.get("url", "").rstrip("/"): s
-                             for contribution in contributions if contribution.get("raw", {}).get("detail")
+                             for contribution in matched_contributions
                              for s in contribution["sources"]}
         new["sources"] = [copy.deepcopy(refreshed_sources.pop(str(s.get("url", "")).rstrip("/"), s))
                           if _canarias(s) else s for s in new.get("sources", [])]
