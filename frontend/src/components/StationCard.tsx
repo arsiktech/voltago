@@ -307,7 +307,7 @@ function StationCardBase({
           <div className="max-w-[44%] flex-none text-right">
             <span className="block text-[11px] font-medium text-muted">{priceInfo.label}</span>
             <span className="relative mt-0.5 inline-grid min-h-7 overflow-hidden align-baseline">
-              <AnimatePresence initial={false} mode="popLayout">
+              <AnimatePresence key={st.price_stale ? 'stale' : 'live'} initial={false} mode="popLayout">
                 <motion.span
                   key={`${price}:${unit || ''}`}
                   variants={countSwap(Boolean(reduceMotion))}

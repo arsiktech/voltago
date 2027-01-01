@@ -335,7 +335,7 @@ function popupHTML(st: Station): string {
   const cs = st.connector_summary
   const total = cs?.total ?? st.total_evse ?? st.connector_count ?? (st.connectors?.length || null)
   let avail: string
-  const stale = st.cache_stale === true
+  const stale = st.cache_stale === true || st.price_stale === true
   const notLive = !hasLiveStatus(st)
   if (!notLive && cs && cs.available != null) {
     const parts = [`${cs.available} available`]

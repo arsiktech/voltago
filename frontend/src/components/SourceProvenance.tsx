@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import { ExternalLink, Plug, ShieldCheck, SquareParking, TriangleAlert } from 'lucide-react'
 import type { Station } from '../types'
-import { connectorInventoryText, corroboration, displayDecisionLevel, publicWebUrl, sourcePageConnectors, sourcePhotoLinks, tariffNotes } from '../lib/format'
+import { connectorInventoryText, corroboration, displayDecisionLevel, isTariffDecisionLabel, isTariffOrFreeClaim, publicWebUrl, sourcePageConnectors, sourcePhotoLinks, tariffNotes } from '../lib/format'
 import { fadeSlide } from '../lib/motion'
 import { sourceName, stationSourceReference } from '../lib/stationSource'
 
@@ -40,6 +40,26 @@ export function SourceProvenance({ st }: { st: Station }) {
   const contact = details?.contact
   const conditions = tariffNotes(st)
   const pageConnectors = sourcePageConnectors(st)
+  const priceStale = st.price_stale === true
+  const detailNotes = (details?.notes || []).filter(
+    (note) => typeof note === 'string' && note.trim() && (!priceStale || !isTariffOrFreeClaim(note)),
+  )
+  const hasDetailsSection = Boolean(
+    details && (
+      details.description ||
+      details.opening_hours ||
+      details.access ||
+      contact ||
+      detailNotes.length > 0 ||
+      publicWebUrl(details.source_url)
+    ),
+  )
+  const tariffText = priceStale
+    ? 'Cached charging tariff hidden while data is stale. Check the source before driving.'
+    : st.tariff_details?.text
+  const chargeSummary = priceStale
+    ? 'Cached charging price claim hidden while data is stale. Check the source before driving.'
+    : charge?.summary
 
   return (
     <motion.div
@@ -48,7 +68,7 @@ export function SourceProvenance({ st }: { st: Station }) {
       animate="show"
       className="mt-3 space-y-3 border-t border-border pt-3"
     >
-      {st.decision?.reason && st.decision.level === displayDecisionLevel(st) && (
+      {st.decision?.reason && st.decision.level === displayDecisionLevel(st) && (!priceStale || (!isTariffDecisionLabel(st.decision.label) && !isTariffOrFreeClaim(st.decision.reason))) && (
         <div className="text-xs text-muted">
           <span className="font-semibold uppercase tracking-wide">Why “{st.decision.label}”:</span>{' '}
           {st.decision.reason}
@@ -61,7 +81,7 @@ export function SourceProvenance({ st }: { st: Station }) {
         </div>
       )}
 
-      {details && (
+      {hasDetailsSection && details && (
         <section className="space-y-1.5 text-sm text-fg-soft" aria-label="Charger information">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Charger information</h3>
           {details.description && <p className="whitespace-pre-line">{details.description}</p>}
@@ -74,8 +94,8 @@ export function SourceProvenance({ st }: { st: Station }) {
               {publicWebUrl(contact.website) && <Ext href={contact.website}>Contact website</Ext>}
             </div>
           )}
-          {details.notes && details.notes.length > 0 && <ul className="list-disc space-y-1 pl-4">
-            {details.notes.map((note, index) => <li key={index}>{note}</li>)}
+          {detailNotes.length > 0 && <ul className="list-disc space-y-1 pl-4">
+            {detailNotes.map((note, index) => <li key={index}>{note}</li>)}
           </ul>}
           {publicWebUrl(details.source_url) && <div className="inline-flex min-h-11 items-center text-xs"><SourceLink st={st} url={details.source_url} name={details.source_name} scope="Information reference" /></div>}
         </section>
@@ -98,10 +118,10 @@ export function SourceProvenance({ st }: { st: Station }) {
         </section>
       )}
 
-      {st.tariff_details && (st.tariff_details.text || conditions.length > 0) && (
+      {st.tariff_details && (tariffText || conditions.length > 0) && (
         <section className="space-y-1.5 text-sm text-fg-soft" aria-label="Charging tariff">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Charging tariff</h3>
-          {st.tariff_details.text && <p className="whitespace-pre-line">{st.tariff_details.text}</p>}
+          {tariffText && <p className={priceStale ? 'text-xs text-muted' : 'whitespace-pre-line'}>{tariffText}</p>}
           {conditions.length > 0 && <ul className="list-disc space-y-1 pl-4">
             {conditions.map((condition) => <li key={condition}>{condition}</li>)}
           </ul>}
@@ -114,7 +134,7 @@ export function SourceProvenance({ st }: { st: Station }) {
           <div className="mb-0.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
             <Plug size={12} /> Charging claim
           </div>
-          <p className="text-fg-soft">{charge.summary}</p>
+          <p className="text-fg-soft">{chargeSummary}</p>
           <div className="mt-0.5 text-xs text-muted">
             <SourceLink st={st} url={charge.url} name={charge.source} scope="Charging reference" />
           </div>
@@ -142,7 +162,7 @@ export function SourceProvenance({ st }: { st: Station }) {
         </div>
       )}
 
-      {st.insight && <p className="text-xs leading-relaxed text-muted">{st.insight}</p>}
+      {st.insight && (!priceStale || !isTariffOrFreeClaim(st.insight)) && <p className="text-xs leading-relaxed text-muted">{st.insight}</p>}
 
       {photoLinks.length > 0 && (
         <section className="space-y-1 text-xs text-muted" aria-label="Source photos">
@@ -159,7 +179,8 @@ export function SourceProvenance({ st }: { st: Station }) {
           <ShieldCheck size={14} className="mt-0.5 flex-none text-brand-strong" />
           <span className="text-fg-soft">
             <span className="font-semibold">Corroboration: {corr.count} independent sources</span>{' '}
-            agree on price &amp; location{corr.families.length ? ` (${corr.families.join(', ')})` : ''}.
+            {priceStale ? 'agree on location (cached price hidden while data is stale)' : 'agree on price & location'}
+            {corr.families.length ? ` (${corr.families.join(', ')})` : ''}.
             This does not verify live availability.
           </span>
         </div>
@@ -180,7 +201,7 @@ export function SourceProvenance({ st }: { st: Station }) {
                 transition={{ duration: 0.14, delay: Math.min(i, 6) * 0.025 }}
               >
                 <SourceLink st={st} url={s.url} name={s.name} scope="General reference" />
-                {s.evidence && <div className="mt-0.5 text-muted">{s.evidence}</div>}
+                {s.evidence && (!priceStale || !isTariffOrFreeClaim(s.evidence)) && <div className="mt-0.5 text-muted">{s.evidence}</div>}
                 {(s.attribution || s.license) && (
                   <div className="mt-0.5 text-muted">
                     {s.attribution ? <>Attribution: {s.attribution}</> : null}

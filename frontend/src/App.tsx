@@ -6,6 +6,14 @@ import { chargerListingQueryOptions, publicTransportErrorMessage, useChargers } 
 import { discoveryRows, readFinderView, saveFinderView, selectedMapRow } from './lib/discovery'
 import { boxAround, containsCoordinate, isLiveBbox, normalizeBbox, widerBoxAround } from './lib/geo'
 import {
+  isChargersResponseStale,
+  maskStaleChargersResponse,
+  maskStaleStation,
+  resolveTrustBannerFlags,
+  useUpstreamFreshness,
+  type FreshnessMode,
+} from './lib/stationFreshness'
+import {
   DEFAULT_FILTERS,
   ageText,
   displayName,
@@ -455,8 +463,10 @@ export default function App() {
     compact: true,
     enabled: !overview,
   })
+  const freshness = useUpstreamFreshness()
+  const activeMode: FreshnessMode = overview ? 'overview' : 'live'
   const data = query.data
-  const { data: effectiveData, usingInstant, liveFailed } = useMemo(
+  const { data: rawEffectiveData, usingInstant, liveFailed } = useMemo(
     () =>
       chooseChargersData({
         overview,
@@ -469,8 +479,26 @@ export default function App() {
       }),
     [overview, data, inventory.data, instant.data, catalogue.data, query.isFetching, query.isPlaceholderData, query.isError, query.isPaused, query.failureCount, viewport, committedBbox],
   )
-  const responseNotLive = responseHasNoLiveAuthority(effectiveData)
-  const responseMixedLive = responseHasMixedLiveAuthority(effectiveData)
+  const upstreamStale = useMemo(
+    () => isChargersResponseStale(freshness, activeMode, rawEffectiveData),
+    [freshness, activeMode, rawEffectiveData],
+  )
+  const effectiveData = useMemo(
+    () => (rawEffectiveData && upstreamStale ? maskStaleChargersResponse(rawEffectiveData) : rawEffectiveData),
+    [rawEffectiveData, upstreamStale],
+  )
+  const inventoryLeads = useMemo(() => {
+    const leads = inventory.data?.leads || []
+    if (!leads.length) return leads
+    const inventoryStale =
+      upstreamStale ||
+      isChargersResponseStale(freshness, activeMode, inventory.data) ||
+      isChargersResponseStale(freshness, 'overview', inventory.data)
+    return inventoryStale ? leads.map(maskStaleStation) : leads
+  }, [inventory.data, upstreamStale, freshness, activeMode])
+  const modeHasOutage = freshness.modes[activeMode].outageVersion > 0 || freshness.rotation.active
+  const responseNotLive = upstreamStale || responseHasNoLiveAuthority(effectiveData)
+  const responseMixedLive = !upstreamStale && responseHasMixedLiveAuthority(effectiveData)
   const mapActive = useMapActivation(Boolean(effectiveData) || query.isError)
 
   // Only a successful location request takes ownership of the search area.
@@ -558,9 +586,9 @@ export default function App() {
     () => allRows.filter((st) => passesFilters(st, filters, '')),
     [allRows, filters],
   )
-  const mapRows = useMemo(() => discoveryRows(inventory.data?.leads || [], allRows)
+  const mapRows = useMemo(() => discoveryRows(inventoryLeads, allRows)
     .filter(st => (!showSaved || (signedIn && savedIds.has(st.id))) && passesFilters(st, filters, '') && isMapLocationVerified(st)),
-    [inventory.data, allRows, filters, showSaved, signedIn, savedIds])
+    [inventoryLeads, allRows, filters, showSaved, signedIn, savedIds])
   // Region shortcuts and location searches own their bounds independently of the map.
   // Intentional map exploration clears an overview region to follow the visible bounds;
   // camera-only changes (selection/resize) must not silently alter the chosen search area.
@@ -616,14 +644,23 @@ export default function App() {
 
   const updated = query.dataUpdatedAt ? ageText(new Date(query.dataUpdatedAt).toISOString()) : ''
   const noLiveMatches = visibleRows.length > 0 && !visibleRows.some(hasLiveStatus)
-  const sourceBackedOnly = usingInstant || liveFailed || responseNotLive || noLiveMatches
+  const sourceBackedOnly = usingInstant || liveFailed || responseNotLive || noLiveMatches || upstreamStale || modeHasOutage
   const trustIsNotLive = overview || sourceBackedOnly
+  const { stale: showStaleBanner, mixedLive } = resolveTrustBannerFlags({
+    effectiveData,
+    responseMixedLive,
+    noLiveMatches,
+    upstreamStale,
+    modeHasOutage,
+    liveFailed,
+    hasVisibleCacheStaleRow: visibleRows.some(row => row.cache_stale),
+  })
   const trustStatus = statusTrustSummary({
     overview,
     sourceBackedOnly,
     isFetching: query.isFetching,
-    stale: effectiveData?.cache?.stale === true || (noLiveMatches && visibleRows.some(row => row.cache_stale)),
-    mixedLive: responseMixedLive && !noLiveMatches,
+    stale: showStaleBanner,
+    mixedLive,
     updated,
     liveReady,
     leadCount,
@@ -668,11 +705,12 @@ export default function App() {
   const regionShortcuts = inSpain ? REGIONS : [{ ...REGIONS[0], label: 'Spain' }]
   const scopeLabel = panelRows.length === 1 ? resultScopeLabel(filters).replace('chargers', 'charger') : resultScopeLabel(filters)
   const firstRouteReady = routeReadyRows[0]
-  const overviewFailed = overview && (query.isError || query.isPaused) && Boolean(effectiveData)
+  const overviewFailed = overview && (query.isError || query.isPaused || modeHasOutage) && Boolean(effectiveData)
+  const liveUnavailable = liveFailed || (!overview && modeHasOutage)
   const areaMotionKey = overview ? 'overview' : committedBbox ? bboxKey(committedBbox) : 'nearby'
   const flowHintAction = overview && (geo.status === 'denied' || geo.status === 'unavailable')
     ? requestLocation
-    : liveFailed
+    : liveUnavailable
       ? () => query.refetch()
       : undefined
   const flowHint: Omit<FlowHintProps, 'onAction'> | null = overview && geo.status === 'locating'
@@ -690,7 +728,7 @@ export default function App() {
           message: 'Enter your home address or city above to search from there instead.',
           actionLabel: 'Try location again',
         }
-      : liveFailed
+      : liveUnavailable
     ? {
         icon: 'offline',
         tone: 'danger',
@@ -1219,7 +1257,14 @@ export default function App() {
             </AnimatePresence>
             {overviewFailed && (
               <div role="status" className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-2 px-3 text-xs">
-                <span>{query.isPaused ? 'Offline.' : 'Refresh failed.'} Showing stored charger data.</span>
+                <span>
+                  {freshness.rotation.active
+                    ? 'The catalogue has changed.'
+                    : query.isPaused || freshness.modes.overview.reason === 'offline'
+                      ? 'Offline.'
+                      : 'Refresh failed.'}{' '}
+                  Showing stored charger data.
+                </span>
                 <button type="button" className="min-h-11 shrink-0 font-semibold underline" disabled={query.isFetching}
                   onClick={() => query.refetch()}>Retry refresh</button>
               </div>
